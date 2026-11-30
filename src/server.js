@@ -18,6 +18,7 @@ const finishedGoodsRoutes = require('./routes/finished-goods');
 const qcLabRoutes = require('./routes/qc-lab');
 const procurementRoutes = require('./routes/procurement');
 const procurementMailRoutes = require('./routes/procurement-mail');
+const paymentsRoutes = require('./routes/payments');
 const usersRoutes = require('./routes/users');
 
 const app = express();
@@ -84,6 +85,9 @@ app.use('/api/procurement/mail', procurementMailRoutes);
 app.use('/procurement/mail', procurementMailRoutes);
 app.use('/api/procurement', procurementRoutes);
 app.use('/procurement', procurementRoutes);
+// Payment Request (finance → vendor payments)
+app.use('/api/payments', paymentsRoutes);
+app.use('/payments', paymentsRoutes);
 app.use('/api/qc-lab', qcLabRoutes);
 app.use('/qc-lab', qcLabRoutes);
 app.use('/api/users', usersRoutes);

@@ -20,6 +20,7 @@ const MODULES = [
   { key: 'qc_lab',      label: 'QC Lab',             description: 'Pellet sampling and lab results.' },
   { key: 'procurement', label: 'Procurement',        description: 'Purchase requests (PB), approvals, purchase orders and goods receipts (LPB). Read is enough to approve the stages assigned to the user.' },
   { key: 'proc_approvals', label: 'Procurement — Approvals only', description: 'Approve or reject the purchase requests waiting on this user. No PB, PO, LPB or master data.' },
+  { key: 'payments',    label: 'Payment Request',    description: 'Vendor payment requests: review chain, bank transfers, verification and vendor bank masters. Read is enough to approve, pay or verify the steps assigned to the user; Write raises PRs and edits masters.' },
   { key: 'users',       label: 'User Management',    description: 'Users, roles and menu access.' },
 ];
 const MODULE_KEYS = MODULES.map((m) => m.key);
