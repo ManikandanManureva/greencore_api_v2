@@ -28,6 +28,11 @@ async function run() {
       )`);
     await client.query('CREATE INDEX IF NOT EXISTS idx_proc_request_pos_request ON proc_request_pos (request_id)');
     await client.query('ALTER TABLE proc_request_items ADD COLUMN IF NOT EXISTS po_id INTEGER REFERENCES proc_request_pos(id) ON DELETE SET NULL');
+    // The request keeps a comma-joined summary of all its PO numbers / suppliers; with 4+ POs it no
+    // longer fits VARCHAR(60) ("value too long" on the 4th PO), so the summary columns become TEXT.
+    await client.query('ALTER TABLE proc_requests ALTER COLUMN po_no TYPE TEXT');
+    await client.query('ALTER TABLE proc_requests ALTER COLUMN supplier_name TYPE TEXT');
+    await client.query('ALTER TABLE proc_requests ALTER COLUMN purchase_notes TYPE TEXT');
     await client.query('CREATE INDEX IF NOT EXISTS idx_proc_request_items_po ON proc_request_items (po_id)');
 
     // Backfill: a request that already has a PO number gets one PO row covering every line.
