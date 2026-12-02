@@ -1014,6 +1014,80 @@ router.post('/vendors', async (req, res) => {
     res.status(201).json({ success: true, data: r.rows[0] });
   } catch (err) { fail(res, err, 'Failed to create the vendor'); }
 });
+/**
+ * Bulk import of vendors from a spreadsheet. Body: { rows: [{ code?, name, bank_name, swift?, branch?, beneficiary, account_no, currency?, npwp?, email?, phone?, address?, notes?, is_active? }], existing: 'skip'|'update', dry_run?: boolean }.
+ * A row matches an existing vendor by code (case-insensitive) or, without a code, by name. dry_run only reports what would happen.
+ * Returns per-row results: { row, action: 'create'|'update'|'skip'|'error', code, name, id?, message?, warnings[] }.
+ */
+router.post('/vendors/import', async (req, res) => {
+  if (!requireAdminOrWriter(req, res)) return;
+  const body = req.body || {};
+  const rows = Array.isArray(body.rows) ? body.rows.slice(0, 2000) : [];
+  const existingMode = body.existing === 'update' ? 'update' : 'skip';
+  const dryRun = body.dry_run === true;
+  if (!rows.length) return res.status(400).json({ success: false, message: 'Nothing to import.' });
+  const currencies = (req.pay && req.pay.settings && req.pay.settings.currencies) || ['IDR'];
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const all = (await client.query('SELECT * FROM pay_vendors')).rows;
+    const byCode = new Map(all.map((v) => [String(v.code).toLowerCase(), v]));
+    const normName = (n) => String(n || '').toLowerCase().replace(/^(pt|cv|ud|pd|tb|pt\.|cv\.)\s+/, '').replace(/[^a-z0-9]/g, '');
+    const byName = new Map(); for (const v of all) { const k = normName(v.name); if (k && !byName.has(k)) byName.set(k, v); }
+    const seenCodes = new Set(), seenNames = new Set(), seenAccounts = new Map();
+    for (const v of all) if (v.account_no) seenAccounts.set(String(v.account_no).replace(/\D/g, ''), v);
+    let nextN = (await client.query(`SELECT COALESCE(MAX((regexp_match(code, '^V(\\d+)$'))[1]::int), 0) AS n FROM pay_vendors`)).rows[0].n;
+    const results = []; const who = actorName(req);
+    for (let i = 0; i < rows.length; i += 1) {
+      const raw = rows[i] || {}; const v = vendorBody(raw); const warnings = []; const rowNo = Number(raw.row) || i + 1;
+      if (!v.name) { results.push({ row: rowNo, action: 'error', code: v.code, name: v.name, message: 'Vendor name is empty.', warnings }); continue; }
+      const codeKey = v.code ? v.code.toLowerCase() : null; const nameKey = normName(v.name);
+      const existing = (codeKey && byCode.get(codeKey)) || (!codeKey && byName.get(nameKey)) || null;
+      // a row that updates an existing vendor only needs the fields it changes
+      if (!(existing && existingMode === 'update') && (!v.account_no || !v.bank_name || !v.beneficiary)) { results.push({ row: rowNo, action: 'error', code: v.code, name: v.name, message: 'Bank, account number and account name are required.', warnings }); continue; }
+      if (raw.currency && !currencies.includes(v.currency)) { warnings.push(`Currency ${v.currency} is not enabled; IDR used.`); v.currency = 'IDR'; }
+      if (v.email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v.email)) { warnings.push(`Email "${v.email}" does not look valid.`); }
+      if (codeKey && seenCodes.has(codeKey)) { results.push({ row: rowNo, action: 'error', code: v.code, name: v.name, message: `Code ${v.code} appears twice in the file.`, warnings }); continue; }
+      if (!codeKey && seenNames.has(nameKey)) { results.push({ row: rowNo, action: 'error', code: v.code, name: v.name, message: 'The same vendor name appears twice in the file.', warnings }); continue; }
+      if (codeKey) seenCodes.add(codeKey); seenNames.add(nameKey);
+      if (!existing && codeKey && byName.get(nameKey)) warnings.push(`A vendor with the same name already exists as ${byName.get(nameKey).code}.`);
+      const acct = String(v.account_no || '').replace(/\D/g, ''); const sameAcct = acct && seenAccounts.get(acct);
+      if (sameAcct && (!existing || sameAcct.id !== existing.id)) warnings.push(`Account ${v.account_no} is already on file for ${sameAcct.code} ${sameAcct.name}.`);
+      if (existing) {
+        if (existingMode === 'skip') { results.push({ row: rowNo, action: 'skip', code: existing.code, name: v.name, id: existing.id, message: `Already exists as ${existing.code}.`, warnings }); continue; }
+        const merged = vendorBody({ ...existing, ...Object.fromEntries(Object.entries(raw).filter(([, val]) => val !== undefined && val !== null && String(val).trim() !== '')), code: existing.code, currency: raw.currency && currencies.includes(String(raw.currency).toUpperCase()) ? raw.currency : existing.currency, is_active: raw.is_active === undefined || raw.is_active === null ? existing.is_active : raw.is_active !== false });
+        if (!merged.account_no || !merged.bank_name || !merged.beneficiary) { results.push({ row: rowNo, action: 'error', code: existing.code, name: v.name, message: 'Bank, account number and account name are required.', warnings }); continue; }
+        const bankChanged = ['bank_name', 'account_no', 'beneficiary', 'swift'].some((k) => String(existing[k] || '') !== String(merged[k] || ''));
+        if (bankChanged) warnings.push('Bank details change; reviewers will see a warning for 30 days.');
+        if (!dryRun) {
+          const history = bankChanged ? [...(existing.history || []).slice(-19), { at: new Date().toISOString(), by: who, from: { bank_name: existing.bank_name, account_no: existing.account_no, beneficiary: existing.beneficiary, swift: existing.swift }, via: 'import' }] : existing.history;
+          await client.query(
+            `UPDATE pay_vendors SET name=$2, bank_name=$3, swift=$4, branch=$5, beneficiary=$6, account_no=$7, currency=$8, npwp=$9, email=$10, phone=$11, address=$12, notes=$13, is_active=$14,
+               bank_changed_at = CASE WHEN $16 THEN NOW() ELSE bank_changed_at END, bank_changed_by = CASE WHEN $16 THEN $15 ELSE bank_changed_by END, history=$17, "updatedBy"=$15, "updatedAt"=NOW() WHERE id=$1`,
+            [existing.id, merged.name, merged.bank_name, merged.swift, merged.branch, merged.beneficiary, merged.account_no, merged.currency, merged.npwp, merged.email, merged.phone, merged.address, merged.notes, merged.is_active, who, bankChanged, JSON.stringify(history || [])]);
+        }
+        if (acct) seenAccounts.set(acct, existing);
+        results.push({ row: rowNo, action: 'update', code: existing.code, name: merged.name, id: existing.id, message: bankChanged ? 'Bank details updated.' : 'Details updated.', warnings });
+        continue;
+      }
+      if (!v.code) { nextN += 1; v.code = `V${String(nextN).padStart(3, '0')}`; while (byCode.has(v.code.toLowerCase()) || seenCodes.has(v.code.toLowerCase())) { nextN += 1; v.code = `V${String(nextN).padStart(3, '0')}`; } seenCodes.add(v.code.toLowerCase()); }
+      let id = null;
+      if (!dryRun) {
+        const r = await client.query(
+          `INSERT INTO pay_vendors (code, name, bank_name, swift, branch, beneficiary, account_no, currency, npwp, email, phone, address, notes, is_active, bank_changed_at, bank_changed_by, "createdBy", "updatedBy")
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW(),$15,$15,$15) RETURNING id`,
+          [v.code, v.name, v.bank_name, v.swift, v.branch, v.beneficiary, v.account_no, v.currency, v.npwp, v.email, v.phone, v.address, v.notes, v.is_active, who]);
+        id = r.rows[0].id;
+      }
+      byCode.set(v.code.toLowerCase(), { ...v, id }); byName.set(nameKey, { ...v, id }); if (acct) seenAccounts.set(acct, { ...v, id });
+      results.push({ row: rowNo, action: 'create', code: v.code, name: v.name, id, warnings });
+    }
+    if (dryRun) await client.query('ROLLBACK'); else await client.query('COMMIT');
+    const count = (a) => results.filter((r) => r.action === a).length;
+    res.json({ success: true, dry_run: dryRun, data: results, summary: { create: count('create'), update: count('update'), skip: count('skip'), error: count('error') } });
+  } catch (err) { await client.query('ROLLBACK').catch(() => {}); fail(res, err, 'Failed to import vendors'); }
+  finally { client.release(); }
+});
 router.put('/vendors/:id', async (req, res) => {
   if (!requireAdminOrWriter(req, res)) return;
   try {
