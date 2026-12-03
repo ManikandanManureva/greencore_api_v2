@@ -1012,8 +1012,8 @@ router.post('/vendors', async (req, res) => {
     const dup = await pool.query('SELECT 1 FROM pay_vendors WHERE LOWER(code) = LOWER($1)', [v.code]);
     if (dup.rows.length) return res.status(409).json({ success: false, message: `Vendor code ${v.code} already exists.` });
     const r = await pool.query(
-      `INSERT INTO pay_vendors (code, name, bank_name, swift, branch, beneficiary, account_no, currency, npwp, email, phone, address, notes, is_active, bank_changed_at, bank_changed_by, "createdBy", "updatedBy")
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW(),$15,$15,$15) RETURNING *`,
+      `INSERT INTO pay_vendors (code, name, bank_name, swift, branch, beneficiary, account_no, currency, npwp, email, phone, address, notes, is_active, "createdBy", "updatedBy")
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15) RETURNING *`,
       [v.code, v.name, v.bank_name, v.swift, v.branch, v.beneficiary, v.account_no, v.currency, v.npwp, v.email, v.phone, v.address, v.notes, v.is_active, actorName(req)]);
     res.status(201).json({ success: true, data: r.rows[0] });
   } catch (err) { fail(res, err, 'Failed to create the vendor'); }
@@ -1078,8 +1078,8 @@ router.post('/vendors/import', async (req, res) => {
       let id = null;
       if (!dryRun) {
         const r = await client.query(
-          `INSERT INTO pay_vendors (code, name, bank_name, swift, branch, beneficiary, account_no, currency, npwp, email, phone, address, notes, is_active, bank_changed_at, bank_changed_by, "createdBy", "updatedBy")
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW(),$15,$15,$15) RETURNING id`,
+          `INSERT INTO pay_vendors (code, name, bank_name, swift, branch, beneficiary, account_no, currency, npwp, email, phone, address, notes, is_active, "createdBy", "updatedBy")
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15) RETURNING id`,
           [v.code, v.name, v.bank_name, v.swift, v.branch, v.beneficiary, v.account_no, v.currency, v.npwp, v.email, v.phone, v.address, v.notes, v.is_active, who]);
         id = r.rows[0].id;
       }
