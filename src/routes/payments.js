@@ -980,6 +980,10 @@ router.get('/reports/summary', async (req, res) => {
 });
 
 // ─── masters ────────────────────────────────────────────────────────────────
+/** Upper-case a master code, turn each run of other characters into one dash and trim dashes ("vat - 1.1" → "VAT-1.1"). */
+function tidyCode(raw, max, badChars) { return (clean(raw, max) || '').toUpperCase().replace(badChars, '-').replace(/-{2,}/g, '-').replace(/^-+|-+$/g, ''); }
+/** 409 when a master record is still referenced, so it can only be set inactive. */
+function stillUsed(res, n, what) { if (n > 0) { res.status(409).json({ success: false, message: `This ${what} is used on ${n} request${n === 1 ? '' : 's'}. Set it inactive instead of deleting it.` }); return true; } return false; }
 function requireAdminOrWriter(req, res) {
   if (isPayAdmin(req) || canWrite(req)) return true;
   res.status(403).json({ success: false, message: 'Only Finance Admin or a payments admin can change master data.' }); return false;
@@ -1105,6 +1109,17 @@ router.put('/vendors/:id', async (req, res) => {
   } catch (err) { fail(res, err, 'Failed to update the vendor'); }
 });
 
+router.delete('/vendors/:id', async (req, res) => {
+  if (!requireAdminOrWriter(req, res)) return;
+  try {
+    const used = (await pool.query('SELECT COUNT(*)::int AS n FROM pay_requests WHERE vendor_id = $1', [req.params.id])).rows[0].n;
+    if (stillUsed(res, used, 'vendor')) return;
+    const r = await pool.query('DELETE FROM pay_vendors WHERE id = $1 RETURNING id, code, name', [req.params.id]);
+    if (!r.rows.length) return res.status(404).json({ success: false, message: 'Vendor not found' });
+    res.json({ success: true, data: r.rows[0] });
+  } catch (err) { fail(res, err, 'Failed to delete the vendor'); }
+});
+
 router.get('/taxes', async (req, res) => {
   try { res.json({ success: true, data: (await pool.query('SELECT t.*, (SELECT COUNT(*)::int FROM pay_request_lines l WHERE l.vat_code = t.code OR l.wht_code = t.code) AS used FROM pay_tax_codes t ORDER BY kind, rate, code')).rows.map((t) => ({ ...t, rate: num(t.rate) })) }); }
   catch (err) { fail(res, err, 'Failed to load tax codes'); }
@@ -1112,7 +1127,7 @@ router.get('/taxes', async (req, res) => {
 router.post('/taxes', async (req, res) => {
   if (!(isPayAdmin(req) || canWrite(req) || roleKey(req) === 'tax_reviewer')) return res.status(403).json({ success: false, message: 'Only the tax team, Finance Admin or a payments admin can change tax codes.' });
   try {
-    const b = req.body || {}; const code = (clean(b.code, 20) || '').toUpperCase().replace(/[^A-Z0-9().-]/g, '-'); const kind = b.kind === 'PPh' ? 'PPh' : 'PPN';
+    const b = req.body || {}; const code = tidyCode(b.code, 20, /[^A-Z0-9().-]+/g); const kind = b.kind === 'PPh' ? 'PPh' : 'PPN';
     if (!code) return res.status(400).json({ success: false, message: 'Code is required.' });
     const dup = await pool.query('SELECT 1 FROM pay_tax_codes WHERE code = $1', [code]);
     if (dup.rows.length) return res.status(409).json({ success: false, message: `Tax code ${code} already exists.` });
@@ -1129,6 +1144,16 @@ router.put('/taxes/:code', async (req, res) => {
     if (!r.rows.length) return res.status(404).json({ success: false, message: 'Tax code not found' });
     res.json({ success: true, data: r.rows[0] });
   } catch (err) { fail(res, err, 'Failed to update the tax code'); }
+});
+router.delete('/taxes/:code', async (req, res) => {
+  if (!(isPayAdmin(req) || canWrite(req) || roleKey(req) === 'tax_reviewer')) return res.status(403).json({ success: false, message: 'Only the tax team, Finance Admin or a payments admin can change tax codes.' });
+  try {
+    const used = (await pool.query('SELECT COUNT(DISTINCT request_id)::int AS n FROM pay_request_lines WHERE vat_code = $1 OR wht_code = $1', [req.params.code])).rows[0].n;
+    if (stillUsed(res, used, 'tax code')) return;
+    const r = await pool.query('DELETE FROM pay_tax_codes WHERE code = $1 RETURNING code', [req.params.code]);
+    if (!r.rows.length) return res.status(404).json({ success: false, message: 'Tax code not found' });
+    res.json({ success: true, data: r.rows[0] });
+  } catch (err) { fail(res, err, 'Failed to delete the tax code'); }
 });
 
 router.get('/banks', async (req, res) => {
@@ -1154,6 +1179,16 @@ router.put('/banks/:id', async (req, res) => {
     res.json({ success: true, data: r.rows[0] });
   } catch (err) { fail(res, err, 'Failed to update the bank account'); }
 });
+router.delete('/banks/:id', async (req, res) => {
+  if (!requireAdminOrWriter(req, res)) return;
+  try {
+    const used = (await pool.query('SELECT (SELECT COUNT(*) FROM pay_requests WHERE bank_account_id = $1)::int + (SELECT COUNT(*) FROM pay_payments WHERE bank_account_id = $1)::int AS n', [req.params.id])).rows[0].n;
+    if (stillUsed(res, used, 'account')) return;
+    const r = await pool.query('DELETE FROM pay_bank_accounts WHERE id = $1 RETURNING id, bank, account_no', [req.params.id]);
+    if (!r.rows.length) return res.status(404).json({ success: false, message: 'Bank account not found' });
+    res.json({ success: true, data: r.rows[0] });
+  } catch (err) { fail(res, err, 'Failed to delete the bank account'); }
+});
 
 router.get('/projects', async (req, res) => {
   try { res.json({ success: true, data: (await pool.query(`SELECT p.*, (SELECT COUNT(DISTINCT l.request_id)::int FROM pay_request_lines l WHERE l.project_code = p.code) AS request_count FROM pay_projects p ORDER BY p.is_active DESC, p.code`)).rows }); }
@@ -1162,7 +1197,7 @@ router.get('/projects', async (req, res) => {
 router.post('/projects', async (req, res) => {
   if (!requireAdminOrWriter(req, res)) return;
   try {
-    const b = req.body || {}; const code = (clean(b.code, 30) || '').toUpperCase().replace(/[^A-Z0-9-]/g, '-');
+    const b = req.body || {}; const code = tidyCode(b.code, 30, /[^A-Z0-9-]+/g);
     if (!code || !clean(b.name, 160)) return res.status(400).json({ success: false, message: 'Code and name are required.' });
     const dup = await pool.query('SELECT 1 FROM pay_projects WHERE code = $1', [code]);
     if (dup.rows.length) return res.status(409).json({ success: false, message: `Project ${code} already exists.` });
@@ -1178,6 +1213,16 @@ router.put('/projects/:code', async (req, res) => {
     if (!r.rows.length) return res.status(404).json({ success: false, message: 'Project not found' });
     res.json({ success: true, data: r.rows[0] });
   } catch (err) { fail(res, err, 'Failed to update the project'); }
+});
+router.delete('/projects/:code', async (req, res) => {
+  if (!requireAdminOrWriter(req, res)) return;
+  try {
+    const used = (await pool.query('SELECT COUNT(DISTINCT request_id)::int AS n FROM pay_request_lines WHERE project_code = $1', [req.params.code])).rows[0].n;
+    if (stillUsed(res, used, 'project')) return;
+    const r = await pool.query('DELETE FROM pay_projects WHERE code = $1 RETURNING code', [req.params.code]);
+    if (!r.rows.length) return res.status(404).json({ success: false, message: 'Project not found' });
+    res.json({ success: true, data: r.rows[0] });
+  } catch (err) { fail(res, err, 'Failed to delete the project'); }
 });
 
 // ─── settings ───────────────────────────────────────────────────────────────
