@@ -61,12 +61,14 @@ const isPayAdmin = (req) => ['super_admin', 'admin'].includes(roleKey(req)) || h
 const canWrite = (req) => hasPermission(req.user, 'payments', 'write');
 
 // ─── access ─────────────────────────────────────────────────────────────────
-// Acting at a stage (approve / return / reject / pay / verify / note / remind) needs Read only.
+// Acting at a stage (approve / return / reject / pay / verify / note / remind, and correcting the PR while it waits at your stage) needs Read only.
 const ACT_ROUTES = /^\/(requests\/\d+\/(approve|return|reject|note|remind|pay|final-approve|final-return|bank|attachments)|payments\/\d+\/(verify|unverify|flag)|uploads)$/;
 router.use(authenticateToken, (req, res, next) => {
   if (!hasPermission(req.user, 'payments', 'read')) return res.status(403).json({ success: false, message: 'Your role is not allowed to view Payment Requests.' });
   if (req.method === 'POST' && ACT_ROUTES.test(req.path.replace(/\/+$/, ''))) return next();
   if (req.method === 'DELETE' && /^\/requests\/\d+\/attachments\/\d+$/.test(req.path)) return next();
+  // A reviewer correcting the PR at their own stage: the handler's can.edit decides (approver / admin / owner / writer).
+  if (req.method === 'PUT' && /^\/requests\/\d+$/.test(req.path.replace(/\/+$/, ''))) return next();
   return requireModule('payments', 'Payment Requests')(req, res, next);
 });
 router.use(async (req, res, next) => {
@@ -232,6 +234,12 @@ async function riskFlags(row, lines) {
     for (const d of dup.rows) flags.push({ level: row.staged_note ? 'warn' : 'bad', code: 'duplicate_invoice', text: `Invoice ${d.invoice_no} is also on ${d.pr_no || 'a draft'} (${d.status}).${row.staged_note ? ' Submitted as a staged payment.' : ' Possible duplicate bill.'}`, request_id: d.id });
   }
   if (row.staged_note) flags.push({ level: 'warn', code: 'staged', text: `Staged payment: ${row.staged_note}` });
+  if (!CLOSED.includes(row.status)) {
+    const unpaidDp = await pool.query(
+      `SELECT y.id, y.pr_no, y.status, d.amount FROM pay_request_dp d JOIN pay_requests y ON y.id = d.dp_request_id
+       WHERE d.request_id = $1 AND y.status NOT IN ('paid','partially_paid')`, [row.id]);
+    for (const d of unpaidDp.rows) flags.push({ level: 'warn', code: 'dp_unpaid', text: `Deducts ${fmtMoney(num(d.amount), row.currency)} for down payment ${d.pr_no}, which is not paid yet (${d.status}). Pay the advance before this one or the vendor is short-paid.`, request_id: d.id });
+  }
   if (row.status !== 'paid' && row.vendor_id && num(row.net) > 0) {
     const same = await pool.query(
       `SELECT id, pr_no, pr_date, status FROM pay_requests WHERE vendor_id = $1 AND id <> $2 AND currency = $3 AND status NOT IN ('cancelled','rejected','draft')
@@ -275,7 +283,7 @@ function decorate(req, row) {
     stage_role: st ? st.role_key : null,
     waiting_for: row.status === 'pending' ? (st ? st.label : 'Approval') : PAYABLE.includes(row.status) ? 'Payer' : row.status === 'final_check' ? 'Final checker' : ['draft', 'returned'].includes(row.status) ? 'Requester' : null,
     can: {
-      edit: (['draft', 'returned'].includes(row.status) && (owner || admin || writer)) || (row.status === 'approved' && admin),
+      edit: (['draft', 'returned'].includes(row.status) && (owner || admin || writer)) || (row.status === 'approved' && admin) || (row.status === 'pending' && (approver || admin)),
       submit: ['draft', 'returned'].includes(row.status) && (owner || admin || writer),
       approve: approver || (row.status === 'pending' && admin),
       return: approver || (row.status === 'pending' && admin),
@@ -377,7 +385,7 @@ async function parseBody(client, req, body, existingId) {
       const id = Number(d.dp_request_id); const amt = round2(num(d.amount));
       if (!id || !(amt > 0)) continue;
       const dp = (await client.query(`SELECT id, vendor_id, currency, payment_type, status FROM pay_requests WHERE id = $1`, [id])).rows[0];
-      if (!dp || dp.vendor_id !== vendorId || dp.currency !== currency || !ADVANCE_TYPES.includes(dp.payment_type) || !['paid', 'partially_paid'].includes(dp.status)) return { error: 'A deducted down payment must be a paid advance of the same vendor and currency.' };
+      if (!dp || dp.vendor_id !== vendorId || dp.currency !== currency || !ADVANCE_TYPES.includes(dp.payment_type) || ['draft', 'returned', 'cancelled', 'rejected'].includes(dp.status)) return { error: 'A deducted down payment must be a submitted advance of the same vendor and currency.' };
       const rem = await dpRemainingFor(client, id, existingId);
       if (amt - rem > 0.005) return { error: `Down payment deduction exceeds the remaining balance (${fmtMoney(rem, currency)}).` };
       dps.push({ dp_request_id: id, amount: amt });
@@ -619,7 +627,11 @@ router.put('/requests/:id', async (req, res) => {
     const row = await loadRequest(client, req.params.id);
     if (!row) { await client.query('ROLLBACK'); return res.status(404).json({ success: false, message: 'Payment request not found' }); }
     if (!decorate(req, row).can.edit) { await client.query('ROLLBACK'); return res.status(403).json({ success: false, message: 'This request can no longer be edited.' }); }
-    const p = await parseBody(client, req, req.body || {}, row.id);
+    const b = req.body || {};
+    if (!['draft', 'returned'].includes(row.status) && ((b.vendor_id != null && Number(b.vendor_id) !== Number(row.vendor_id)) || (b.currency && String(b.currency).toUpperCase() !== row.currency) || (b.payment_type && b.payment_type !== row.payment_type))) {
+      await client.query('ROLLBACK'); return res.status(400).json({ success: false, message: 'Vendor, currency and payment type are locked once a request is submitted. Return it to the requester to change those.' });
+    }
+    const p = await parseBody(client, req, b, row.id);
     if (p.error) { await client.query('ROLLBACK'); return res.status(400).json({ success: false, message: p.error }); }
     const h = p.header;
     const snap = ['draft', 'returned'].includes(row.status) ? h.vendor_snap : row.vendor_snap; // the account is locked once submitted
@@ -629,7 +641,7 @@ router.put('/requests/:id', async (req, res) => {
       [row.id, h.pr_date, h.due_date, h.vendor_id, JSON.stringify(snap), h.payment_type, h.currency, h.purpose, h.reference, h.department, h.departments, h.projects, h.requested_by,
         h.bank_account_id || row.bank_account_id || await defaultBankId(h.currency), h.dp_link_id, h.staged_note, JSON.stringify(h.checks), JSON.stringify(h.attachments), h.dpp, h.ppn, h.pph, h.dp_deduction, h.net, actorName(req)]);
     await writeLines(client, row.id, p.calc, p.dps);
-    await logHistory(client, { requestId: row.id, action: 'edited', from: row.status, to: row.status, note: row.status === 'approved' ? `Corrected after approval · net ${fmtMoney(h.net, h.currency)}` : `${p.calc.lines.length} line(s) · net ${fmtMoney(h.net, h.currency)}`, req });
+    await logHistory(client, { requestId: row.id, action: 'edited', from: row.status, to: row.status, note: row.status === 'approved' ? `Corrected after approval · net ${fmtMoney(h.net, h.currency)}` : row.status === 'pending' ? `Corrected during ${stageLabelFor(req, row) || 'review'} · ${p.calc.lines.length} line(s) · net ${fmtMoney(h.net, h.currency)}` : `${p.calc.lines.length} line(s) · net ${fmtMoney(h.net, h.currency)}`, req });
     await client.query('COMMIT');
     res.json({ success: true, data: decorate(req, await loadRequest(pool, row.id)) });
   } catch (err) { await client.query('ROLLBACK').catch(() => {}); fail(res, err, 'Failed to save the payment request'); }
