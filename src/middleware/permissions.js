@@ -17,7 +17,7 @@ const MODULES = [
   { key: 'parts',       label: 'Packing Material',   description: 'Packaging material master and its stock movements.' },
   { key: 'spare_parts', label: 'Spare Parts',        description: 'Machine spare parts for PC/PE and PET lines.' },
   { key: 'outgoing',    label: 'Outgoing / Sales',   description: 'Finished goods, flakes and by-product shipments, bag REF lists.' },
-  { key: 'qc_lab',      label: 'QC Lab',             description: 'Pellet sampling and lab results.' },
+  { key: 'qc_lab',      label: 'QC Lab',             description: 'Finished Goods Pellet and Flakes lab results. Write = analyst (enters results, stamped as Tested by). Delete = supervisor (approves samples, which locks them, and unlocks them).' },
   { key: 'procurement', label: 'Procurement',        description: 'Purchase requests (PB), approvals, purchase orders and goods receipts (LPB). Read is enough to approve the stages assigned to the user.' },
   { key: 'proc_approvals', label: 'Procurement — Approvals only', description: 'Approve or reject the purchase requests waiting on this user. No PB, PO, LPB or master data.' },
   { key: 'payments',    label: 'Payment Request',    description: 'Vendor payment requests: review chain, bank transfers, verification and vendor bank masters. Read is enough to approve, pay or verify the steps assigned to the user; Write raises PRs and edits masters.' },

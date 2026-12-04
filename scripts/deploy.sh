@@ -53,6 +53,7 @@ node src/scripts/add-finished-goods-opening-stock-as-of.js
 node src/scripts/create-qc-lab.js
 node src/scripts/create-qc-lab-user.js
 node src/scripts/add-qc-lab-photo-column.js
+node src/scripts/add-qc-lab-approval-flakes.js
 
 # Procurement (PB → approvals → PO → LPB)
 node src/scripts/create-procurement.js
