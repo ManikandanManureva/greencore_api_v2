@@ -341,6 +341,25 @@ router.get('/stations', authenticateToken, async (req, res) => {
   }
 });
 
+// A shift's day comes from its start_time everywhere: bag numbers, date filters, reports. The server
+// keeps UTC, and the plant's day turns at 07:00 WIB, which is 00:00 UTC. So a Shift 1 the app starts
+// at 06:40 WIB (handing over early from Shift 3) would get yesterday's bag numbers.
+const PLANT_UTC_OFFSET_MINUTES = 7 * 60; // WIB, no daylight saving
+const EARLY_START_MAX_MINUTES = 30; // the app's handover window (src/utils/nextShift.ts)
+
+/** Started shortly before its scheduled time, a shift counts from the scheduled time. Otherwise null. */
+function scheduledStartIfEarly(shiftStartTime, now = new Date()) {
+  const [h, m] = String(shiftStartTime || '').split(':').map(Number);
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return null;
+  const offsetMs = PLANT_UTC_OFFSET_MINUTES * 60 * 1000;
+  const plantNow = new Date(now.getTime() + offsetMs);
+  const scheduled = new Date(
+    Date.UTC(plantNow.getUTCFullYear(), plantNow.getUTCMonth(), plantNow.getUTCDate(), h, m) - offsetMs,
+  );
+  const minutesEarly = (scheduled.getTime() - now.getTime()) / 60000;
+  return minutesEarly > 0 && minutesEarly <= EARLY_START_MAX_MINUTES ? scheduled : null;
+}
+
 // 5. Start a shift session
 router.post('/start-shift', authenticateToken, async (req, res) => {
   // Support both { shiftTypeId } and { lineId } (frontend may send selectedShift.id as lineId only)
@@ -374,12 +393,21 @@ router.post('/start-shift', authenticateToken, async (req, res) => {
       });
     }
 
-    const result = await pool.query(
-      `INSERT INTO operator_shifts (user_id, shift_type_id, material_type_id, is_active)
-       VALUES ($1, $2, $3, true)
-       RETURNING *`,
-      [userId, Number(shiftTypeId), materialTypeId]
-    );
+    const typeRes = await pool.query('SELECT start_time FROM shift_types WHERE id = $1', [Number(shiftTypeId)]);
+    const startAt = typeRes.rows[0] ? scheduledStartIfEarly(typeRes.rows[0].start_time) : null;
+    const result = startAt
+      ? await pool.query(
+          `INSERT INTO operator_shifts (user_id, shift_type_id, material_type_id, is_active, start_time)
+           VALUES ($1, $2, $3, true, $4::timestamptz AT TIME ZONE current_setting('TimeZone'))
+           RETURNING *`,
+          [userId, Number(shiftTypeId), materialTypeId, startAt.toISOString()]
+        )
+      : await pool.query(
+          `INSERT INTO operator_shifts (user_id, shift_type_id, material_type_id, is_active)
+           VALUES ($1, $2, $3, true)
+           RETURNING *`,
+          [userId, Number(shiftTypeId), materialTypeId]
+        );
 
     res.json({ success: true, message: 'Shift started successfully', data: result.rows[0] });
   } catch (error) {
