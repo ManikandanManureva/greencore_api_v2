@@ -16,6 +16,7 @@ const partsInventoryRoutes = require('./routes/parts-inventory');
 const sparePartsRoutes = require('./routes/spareparts');
 const finishedGoodsRoutes = require('./routes/finished-goods');
 const qcLabRoutes = require('./routes/qc-lab');
+const qcReturnBagRoutes = require('./routes/qc-return-bags');
 const procurementRoutes = require('./routes/procurement');
 const procurementMailRoutes = require('./routes/procurement-mail');
 const paymentsRoutes = require('./routes/payments');
@@ -88,6 +89,10 @@ app.use('/procurement', procurementRoutes);
 // Payment Request (finance → vendor payments)
 app.use('/api/payments', paymentsRoutes);
 app.use('/payments', paymentsRoutes);
+// Return bags first: QC Lab's router guards everything under /qc-lab with qc_lab only, and PPIC
+// (Production) users log return bags too.
+app.use('/api/qc-lab/return-bags', qcReturnBagRoutes);
+app.use('/qc-lab/return-bags', qcReturnBagRoutes);
 app.use('/api/qc-lab', qcLabRoutes);
 app.use('/qc-lab', qcLabRoutes);
 app.use('/api/users', usersRoutes);

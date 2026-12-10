@@ -54,6 +54,7 @@ node src/scripts/create-qc-lab.js
 node src/scripts/create-qc-lab-user.js
 node src/scripts/add-qc-lab-photo-column.js
 node src/scripts/add-qc-lab-approval-flakes.js
+node src/scripts/create-qc-sample-return-bags.js
 
 # Procurement (PB → approvals → PO → LPB)
 node src/scripts/create-procurement.js

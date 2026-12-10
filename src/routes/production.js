@@ -8,6 +8,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const multer = require('multer');
 const { isS3Configured, uploadBuffer, getSignedUrlForKey, keyFromS3Url } = require('../config/s3');
+const { isBoretechWashingInputLookup, returnBagsAsInputRows } = require('../services/sampleReturnBags');
 
 const PHOTO_UPLOAD_DIR = path.join(__dirname, '..', '..', 'uploads', 'production');
 fs.mkdirSync(PHOTO_UPLOAD_DIR, { recursive: true });
@@ -1613,6 +1614,7 @@ router.get('/search-logs', authenticateToken, async (req, res) => {
       if (mtRes.rows.length > 0) materialTypeName = (mtRes.rows[0].name || '').toUpperCase();
     }
 
+    let currentStationCode = null;
     if (currentStationId) {
       const currentStationResult = await pool.query(
         "SELECT code FROM stations WHERE id = $1 LIMIT 1",
@@ -1620,7 +1622,7 @@ router.get('/search-logs', authenticateToken, async (req, res) => {
       );
 
       if (currentStationResult.rows.length > 0) {
-        const currentStationCode = currentStationResult.rows[0].code;
+        currentStationCode = currentStationResult.rows[0].code;
 
         // Washing: input from Crusher (CRS)
         if (currentStationCode === 'WSH') {
@@ -1779,7 +1781,28 @@ router.get('/search-logs', authenticateToken, async (req, res) => {
     }
 
     const result = await pool.query(sql, params);
-    res.json({ success: true, data: result.rows });
+    let rows = result.rows;
+
+    // PET Boretech input: QC sample return bags (flakes) waiting for rework are offered alongside
+    // the pending Washing bags, so the operator can scan one in like any other input bag.
+    if (targetStationId && (String(currentStationCode || '').toUpperCase() === 'EXT' || String(currentStationCode || '').toUpperCase() === 'EXTR')) {
+      const tgt = await pool.query('SELECT code FROM stations WHERE id = $1 LIMIT 1', [targetStationId]);
+      const lookup = {
+        currentStationCode, materialTypeName, targetStationCode: tgt.rows[0] && tgt.rows[0].code,
+        targetStatus, sourceSubLines: source_sub_lines, shiftId: shift_id,
+      };
+      if (materialTypeId && isBoretechWashingInputLookup(lookup)) {
+        try {
+          const extra = await returnBagsAsInputRows(pool, { materialTypeId, query: q, stationId: targetStationId });
+          if (extra.length) rows = rows.concat(extra);
+        } catch (e) {
+          // Table missing (migration not run yet) must never break the normal input lookup.
+          if (e.code !== '42P01') console.error('QC return bags input lookup failed:', e.message);
+        }
+      }
+    }
+
+    res.json({ success: true, data: rows });
   } catch (error) {
     console.error('Error searching logs:', error);
     res.status(500).json({ success: false, message: 'Internal server error' });
