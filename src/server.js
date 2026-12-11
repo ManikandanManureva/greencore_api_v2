@@ -19,6 +19,8 @@ const qcLabRoutes = require('./routes/qc-lab');
 const qcReturnBagRoutes = require('./routes/qc-return-bags');
 const procurementRoutes = require('./routes/procurement');
 const procurementMailRoutes = require('./routes/procurement-mail');
+const packingRoutes = require('./routes/packing');
+const packingMailRoutes = require('./routes/packing-mail');
 const paymentsRoutes = require('./routes/payments');
 const usersRoutes = require('./routes/users');
 
@@ -77,6 +79,11 @@ app.use('/api/parts', partsRoutes);
 app.use('/parts', partsRoutes);
 app.use('/api/parts-inventory', partsInventoryRoutes);
 app.use('/parts-inventory', partsInventoryRoutes);
+// Packing Material documents (approval email links first: token in the URL, no JWT)
+app.use('/api/packing/mail', packingMailRoutes);
+app.use('/packing/mail', packingMailRoutes);
+app.use('/api/packing', packingRoutes);
+app.use('/packing', packingRoutes);
 app.use('/api/spareparts', sparePartsRoutes);
 app.use('/spareparts', sparePartsRoutes);
 app.use('/api/finished-goods', finishedGoodsRoutes);

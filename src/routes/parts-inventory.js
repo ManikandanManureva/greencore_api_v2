@@ -8,6 +8,9 @@ const { POOLS, MOVEMENT_TYPES, poolForMovement, poolBalanceSql, poolQty, bothPoo
 const { maybeAutoDraftPb } = require('../services/autoDraftPb');
 
 router.use(authenticateToken, requireModule('parts', 'Parts Inventory'));
+// Since the move to Packing Material documents (cut-off 30 Nov 2026) these screens are read-only
+// history: stock moves only through documents (routes/packing.js) and the LPB.
+router.use((req, res, next) => (req.method === 'GET' ? next() : res.status(410).json({ success: false, message: 'Packing Material now works with documents (Packing Material → Documents). The old Stock IN / Outgoing / Correction / Damage screens are read-only history.' })));
 
 function parsePool(v, fallback = 'SALES') { return POOLS.includes(String(v || '').toUpperCase()) ? String(v).toUpperCase() : fallback; }
 // Movement type decides the pool an issue draws from; old clients still send only `purpose`.

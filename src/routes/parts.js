@@ -101,6 +101,15 @@ router.post('/', async (req, res) => {
 router.put('/:id', async (req, res) => {
   try {
     const body = req.body || {};
+    // Minimum stock changes go through the Packing Material approval (Item master → Request change).
+    if (body.reorder_level !== undefined) {
+      const cur = await pool.query('SELECT reorder_level FROM pm_item WHERE id = $1', [req.params.id]);
+      const next = body.reorder_level === '' || body.reorder_level == null ? 0 : Number(body.reorder_level);
+      if (cur.rows.length && Math.abs(Number(cur.rows[0].reorder_level || 0) - next) > 0.0001) {
+        return res.status(409).json({ success: false, message: 'Minimum stock changes need SCM approval: use Packing Material → Item Master → Request change.' });
+      }
+      delete body.reorder_level;
+    }
     const sets = [];
     const vals = [];
     for (const f of Object.keys(FIELDS)) {

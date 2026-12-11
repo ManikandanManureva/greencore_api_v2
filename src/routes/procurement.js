@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { poolBalanceSql } = require('../services/stockPools');
+const PM = require('../services/pmStock');
 
 // A 500 whose real cause is "relation proc_requests does not exist" means the API was restarted
 // without running scripts/deploy.sh (which runs src/scripts/create-procurement.js) — say so,
@@ -651,8 +651,8 @@ router.get('/items', async (req, res) => {
     if (source === 'all' || source === 'part') {
       const r = await pool.query(
         `SELECT p.id, p.code, p.description, p.category AS group_name, p.uom AS unit, p.size_spec, p.variant, p.supplier, p.reorder_level,
-                ${poolBalanceSql('SALES', 'p.id')} AS stock,
-                ${poolBalanceSql('MOVING', 'p.id')} AS moving_stock
+                ${PM.warehouseStockSql('p')} AS stock,
+                ${PM.productionStockSql('p')} AS moving_stock
          FROM pm_item p
          WHERE p.is_active = true
            AND ($1 = '' OR p.code ILIKE $2 OR p.description ILIKE $2 OR p.category ILIKE $2 OR p.variant ILIKE $2)
@@ -1477,6 +1477,8 @@ async function reverseStock(client, req, { line, qty, receipt, reason }) {
     return true;
   }
   if (line.source === 'part' && line.source_id) {
+    // Packing Material documents: the whole LPB's Stock IN is cancelled in voidReceiptTx.
+    if (String(line.stock_ref || line.hold_stock_ref || '').startsWith('PM:')) return true;
     const part = await client.query('SELECT id, code, description, uom FROM pm_item WHERE id = $1', [line.source_id]);
     if (!part.rows.length) return false;
     const p = part.rows[0];
@@ -1484,6 +1486,7 @@ async function reverseStock(client, req, { line, qty, receipt, reason }) {
     const siId = /^SI-(\d+)$/.test(siRef) ? Number(siRef.slice(3)) : null;
     const poolRow = siId ? await client.query('SELECT pool FROM parts_stock_in WHERE id = $1', [siId]) : { rows: [] };
     const pool_ = poolRow.rows.length && poolRow.rows[0].pool === 'MOVING' ? 'MOVING' : 'SALES';
+    const { poolBalanceSql } = require('../services/stockPools');
     const bal = await client.query(`SELECT ${poolBalanceSql(pool_)} AS qty`, [p.id]);
     const current = parseFloat(bal.rows[0].qty) || 0;
     const ins = await client.query(
@@ -1606,7 +1609,7 @@ router.get('/receipts/:id', async (req, res) => {
 });
 
 // Posts a received line into the inventory it came from, so stock goes up without re-typing.
-async function postToStock(client, req, { item, qty, receipt, row }) {
+async function postToStock(client, req, { item, qty, receipt, row, receiptItemId = null }) {
   const by = receipt.received_by || actorName(req) || 'Warehouse';
   const poNo = row && row.po_no;
   if (item.source === 'spare_part' && item.source_id) {
@@ -1621,23 +1624,10 @@ async function postToStock(client, req, { item, qty, receipt, row }) {
     return `SP:${receipt.grn_no}`;
   }
   if (item.source === 'part' && item.source_id) {
-    const part = await client.query('SELECT id, code, description, uom FROM pm_item WHERE id = $1', [item.source_id]);
+    // Packing Material: Stock IN is a document posted straight away (Warehouse, the pool chosen on the LPB line).
+    const part = await client.query('SELECT id FROM pm_item WHERE id = $1', [item.source_id]);
     if (!part.rows.length) return null;
-    const p = part.rows[0];
-    const ins = await client.query(
-      `INSERT INTO parts_stock_in (purchase_order_id, entry_date, supplier_name, part_id, part_code, part_description, uom, quantity_received, received_by, notes, status, pool)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'verified',$11) RETURNING id`,
-      [poNo || receipt.grn_no, receipt.receipt_date, receipt.supplier_name || (row && row.supplier_name) || 'Procurement', p.id, p.code, p.description, p.uom, qty, by, `${receipt.grn_no}${receipt.delivery_note ? ` · SJ ${receipt.delivery_note}` : ''}`, item.pool === 'MOVING' ? 'MOVING' : 'SALES'],
-    );
-    const pool_ = item.pool === 'MOVING' ? 'MOVING' : 'SALES';
-    const bal = await client.query(`SELECT ${poolBalanceSql(pool_)} AS qty`, [p.id]);
-    const refId = `SI-${String(ins.rows[0].id).padStart(4, '0')}`;
-    await client.query(
-      `INSERT INTO parts_stock_ledger (transaction_date, transaction_type, reference_id, part_id, part_code, part_description, quantity_in, quantity_out, balance_after, performed_by, notes)
-       VALUES ($1,'stock_in',$2,$3,$4,$5,$6,NULL,$7,$8,$9)`,
-      [receipt.receipt_date, refId, p.id, p.code, p.description, qty, parseFloat(bal.rows[0].qty) || 0, by, `${receipt.grn_no}${pool_ === 'MOVING' ? ' (moving pool)' : ''}`],
-    );
-    return refId;
+    return PM.receiveFromLpb(client, { itemId: item.source_id, qty, pool: item.pool, receipt, receiptItemId: receiptItemId || null, poNo, actor: by, actorId: req.user && req.user.id });
   }
   return null;
 }
@@ -1740,12 +1730,17 @@ async function createReceipt(client, req, b, opts = {}) {
         stockRef = await postToStock(client, req, { item: l, qty: l.qty_ok, receipt, row });
         if (stockRef) posted += 1;
       }
-      await client.query(
+      const insItem = await client.query(
         `INSERT INTO proc_receipt_items (receipt_id, request_item_id, qty, condition, stock_ref, qty_ok, qty_reject, qty_hold, qc_note, image_key, image_name, source, source_id, item_code, description, unit, pool)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id`,
         [receipt.id, l.request_item_id, l.qty_ok, l.qty_hold > 0 ? 'partial_damage' : l.qty_reject > 0 && l.qty_ok === 0 ? 'damaged' : l.qty_reject > 0 ? 'partial_damage' : 'good', stockRef,
           l.qty_ok, l.qty_reject, l.qty_hold, l.qc_note, l.image_key, l.image_name, l.source, l.source_id, l.item_code, l.description, l.unit, l.source === 'part' ? l.pool : null],
       );
+      if (stockRef && stockRef.startsWith('PM:')) {
+        await client.query(
+          `UPDATE pm_doc_lines SET receipt_item_id = $1 WHERE id = (SELECT MAX(x.id) FROM pm_doc_lines x JOIN pm_docs d ON d.id = x.doc_id WHERE d.doc_no = $2 AND x.item_id = $3 AND x.receipt_item_id IS NULL)`,
+          [insItem.rows[0].id, stockRef.slice(3), l.source_id]);
+      }
       if (l.request_item_id && l.qty_ok > 0) await client.query('UPDATE proc_request_items SET received_qty = received_qty + $2 WHERE id = $1', [l.request_item_id, l.qty_ok]);
     }
     const summary = `${lines.length} line(s) · OK ${lines.reduce((a, l) => a + l.qty_ok, 0)}${totalReject ? ` · reject ${totalReject}` : ''}${totalHold ? ` · hold ${totalHold}` : ''}${posted ? ` · ${posted} posted to stock` : ''}`;
@@ -1798,7 +1793,7 @@ router.post('/receipts/:id/hold', async (req, res) => {
       const h = Number(l.qty_hold);
       if (action === 'release') {
         let ref = null;
-        if (receipt.posted_to_stock && ['spare_part', 'part'].includes(l.source) && l.source_id) ref = await postToStock(client, req, { item: l, qty: h, receipt, row });
+        if (receipt.posted_to_stock && ['spare_part', 'part'].includes(l.source) && l.source_id) ref = await postToStock(client, req, { item: l, qty: h, receipt, row, receiptItemId: l.id });
         await client.query(`UPDATE proc_receipt_items SET qty_ok = qty_ok + $2, qty = qty + $2, qty_hold = 0, hold_resolved = 'ok', hold_stock_ref = $3, qc_note = CASE WHEN $4 <> '' THEN COALESCE(qc_note, '') || ' · released: ' || $4 ELSE qc_note END WHERE id = $1`, [l.id, h, ref, note]);
         if (l.request_item_id) await client.query('UPDATE proc_request_items SET received_qty = received_qty + $2 WHERE id = $1', [l.request_item_id, h]);
       } else {
@@ -1825,6 +1820,7 @@ router.post('/receipts/:id/hold', async (req, res) => {
 // re-opened and the document is kept, struck through, with the reason. { reason }
 /** Reverse a receipt inside the caller's transaction: stock postings, PB received_qty, open holds. */
 async function voidReceiptTx(client, req, receipt, reason, { note } = {}) {
+  await PM.voidLpb(client, { receipt, reason: note || reason, actor: actorName(req) || 'Warehouse', actorId: req.user && req.user.id });
   const lines = await client.query('SELECT * FROM proc_receipt_items WHERE receipt_id = $1 FOR UPDATE', [receipt.id]);
   let reversed = 0; let reopened = 0;
   for (const l of lines.rows) {
@@ -1998,7 +1994,7 @@ router.get('/reminders', async (req, res) => {
         SELECT 'spare_part' AS source, i.id AS source_id, i.part_no AS code, i.description, i.unit, i.current_qty AS stock, i.min_stock AS min
         FROM spare_parts_items i WHERE i.min_stock IS NOT NULL AND i.min_stock > 0 AND i.current_qty <= i.min_stock
       ), pm AS (
-        SELECT 'part' AS source, p.id AS source_id, p.code, p.description, p.uom AS unit, ${poolBalanceSql('SALES', 'p.id')} AS stock, p.reorder_level AS min
+        SELECT 'part' AS source, p.id AS source_id, p.code, p.description, p.uom AS unit, ${PM.warehouseStockSql('p')} AS stock, p.reorder_level AS min
         FROM pm_item p WHERE p.is_active = true AND p.reorder_level IS NOT NULL AND p.reorder_level > 0
       )
       SELECT * FROM (SELECT * FROM sp UNION ALL SELECT * FROM pm WHERE pm.stock <= pm.min) u

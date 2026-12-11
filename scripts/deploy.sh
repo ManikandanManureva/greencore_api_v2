@@ -62,6 +62,7 @@ node src/scripts/add-procurement-approval-config.js
 node src/scripts/add-procurement-receipt-qc.js
 node src/scripts/add-packaging-pools-issue-types.js
 node src/scripts/add-packaging-batch-sales-link.js
+node src/scripts/create-packing-docs.js
 node src/scripts/add-procurement-general-items.js
 node src/scripts/add-procurement-multi-po.js
 node src/scripts/fix-imported-sample-links.js
