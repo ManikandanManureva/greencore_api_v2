@@ -651,7 +651,9 @@ router.post('/docs/:id/print', async (req, res) => {
 });
 
 // ─── shipments (Finished Goods) for deliveries ───────────────────────────────
-const SHIP_KEY = `COALESCE(NULLIF(s.ref_no, ''), '#' || s.id)`;
+// One shipment = one REF / invoice on one day: the same invoice number is reused for loads that
+// leave on different days, and each needs its own packaging delivery. Key e.g. "2026285 / 2026-11-30".
+const SHIP_KEY = `CASE WHEN NULLIF(s.ref_no, '') IS NULL THEN '#' || s.id ELSE s.ref_no || ' / ' || to_char(s.shipment_date, 'YYYY-MM-DD') END`;
 router.get('/shipments', async (req, res) => {
   try {
     const q = String(req.query.search || '').trim();

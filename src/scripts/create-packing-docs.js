@@ -270,6 +270,15 @@ async function run() {
         reopen_reason TEXT
       )`);
 
+    // 18 Dec 2026: a shipment is now "REF / day" (the same invoice number is reused on different
+    // days). Deliveries saved with the old plain-REF key move to the new key when that REF has
+    // only one shipment day; a REF on several days stays as typed. Re-running changes nothing.
+    await client.query(`
+      UPDATE pm_docs d SET shipment_ref = x.ref_no || ' / ' || x.day
+      FROM (SELECT ref_no, to_char(MIN(shipment_date), 'YYYY-MM-DD') AS day FROM finished_goods_shipments
+            WHERE NULLIF(ref_no, '') IS NOT NULL GROUP BY ref_no HAVING COUNT(DISTINCT shipment_date) = 1) x
+      WHERE d.shipment_ref = x.ref_no`);
+
     await client.query('COMMIT');
     console.log('✓ Packing Material documents ready (pm_docs, pm_moves, pm_batches, approvals, audit, opname, periods).');
   } catch (err) {

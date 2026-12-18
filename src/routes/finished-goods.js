@@ -1151,9 +1151,15 @@ router.get('/shipments', async (req, res) => {
   }
 });
 
+// One row of the Outgoing list = one REF on one day for one material. The same invoice number is
+// reused for loads that leave on different days (client, 18 Dec 2026), and those must stay
+// separate shipments rather than merge into the first one. A row with no REF stands on its own.
+const FG_GROUP_KEY = `CASE WHEN NULLIF(s.ref_no, '') IS NULL THEN '#' || s.id
+  ELSE s.ref_no || ' / ' || to_char(s.shipment_date, 'YYYY-MM-DD') || ' / ' || mt.name || COALESCE(' ' || NULLIF(s.pet_type, 'NA'), '') END`;
+
 // Finished Goods, the way the customer paperwork is organised: the REF / invoice is the parent,
 // and each delivery note (DN) under it is one container with its own jumbo bags. A shipment row
-// is still one DN, so this groups the rows by ref_no; a row with no REF stands on its own.
+// is still one DN, so this groups the rows by FG_GROUP_KEY (REF + date + material).
 router.get('/shipments/grouped', async (req, res) => {
   try {
     const category = parseCategory(req.query.category);
@@ -1171,19 +1177,19 @@ router.get('/shipments/grouped', async (req, res) => {
     if (date_from) { params.push(date_from); where.push(`s.shipment_date >= $${params.length}`); }
     if (date_to) { params.push(date_to); where.push(`s.shipment_date <= $${params.length}`); }
 
-    // A matching DN pulls in its whole REF, so a search for one DN number still shows the parent
-    // with all of its containers.
+    // A matching DN pulls in its whole REF (that day), so a search for one DN number still shows
+    // the parent with all of its containers.
     const rowsRes = await pool.query(
       `WITH hit AS (
-         SELECT DISTINCT COALESCE(NULLIF(s.ref_no, ''), '#' || s.id) AS gkey
+         SELECT DISTINCT ${FG_GROUP_KEY} AS gkey
          FROM finished_goods_shipments s JOIN material_types mt ON mt.id = s.material_type_id
          WHERE ${where.join(' AND ')}
        )
-       SELECT s.*, mt.name AS material, COALESCE(NULLIF(s.ref_no, ''), '#' || s.id) AS gkey,
+       SELECT s.*, mt.name AS material, ${FG_GROUP_KEY} AS gkey,
               (SELECT COUNT(*)::int FROM finished_goods_shipment_bags b WHERE b.shipment_id = s.id) AS bag_count
        FROM finished_goods_shipments s
        JOIN material_types mt ON mt.id = s.material_type_id
-       WHERE s.category = $1 AND COALESCE(NULLIF(s.ref_no, ''), '#' || s.id) IN (SELECT gkey FROM hit)
+       WHERE s.category = $1 AND ${FG_GROUP_KEY} IN (SELECT gkey FROM hit)
        ORDER BY s.shipment_date DESC, s.id DESC`,
       params,
     );
