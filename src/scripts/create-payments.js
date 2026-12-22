@@ -258,6 +258,23 @@ async function run() {
       )`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_pay_history_request ON pay_history (request_id, "createdAt")`);
 
+    // Dec 2026: DP / instalment / final payment billed as a % of the full PO value (lines keep the full value),
+    // entered either as a percentage or as an amount before VAT; full_* keep the 100% totals.
+    await client.query(`
+      ALTER TABLE pay_requests
+        ADD COLUMN IF NOT EXISTS pct       NUMERIC(9,4),
+        ADD COLUMN IF NOT EXISTS pct_mode  VARCHAR(4),
+        ADD COLUMN IF NOT EXISTS dp_amount NUMERIC(18,2),
+        ADD COLUMN IF NOT EXISTS full_dpp  NUMERIC(18,2),
+        ADD COLUMN IF NOT EXISTS full_ppn  NUMERIC(18,2),
+        ADD COLUMN IF NOT EXISTS full_pph  NUMERIC(18,2)`);
+    // Dec 2026: major projects are flagged on every PR and tracked against an optional budget.
+    await client.query(`
+      ALTER TABLE pay_projects
+        ADD COLUMN IF NOT EXISTS is_major BOOLEAN NOT NULL DEFAULT false,
+        ADD COLUMN IF NOT EXISTS budget   NUMERIC(18,2),
+        ADD COLUMN IF NOT EXISTS note     TEXT`);
+
     // ── seeds ──────────────────────────────────────────────────────────────
     for (const [code, kind, type, description, rate] of TAX_CODES) {
       await client.query(

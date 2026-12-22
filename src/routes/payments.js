@@ -33,6 +33,8 @@ const PAYABLE = ['approved', 'partially_paid'];
 const CLOSED = ['paid', 'rejected', 'cancelled'];
 const PAYMENT_TYPES = ['Vendor invoice', 'Down payment', 'Instalment', 'Final payment', 'Reimbursement', 'Other'];
 const ADVANCE_TYPES = ['Down payment', 'Instalment'];
+// These may bill only a share of the full PO value (lines keep the full value; see billedTotals).
+const PCT_TYPES = ['Down payment', 'Instalment', 'Final payment'];
 const DOC_TYPES = ['Invoice', 'PO / contract', 'Tax invoice', 'Handover / GRN', 'Proforma', 'Withholding slip', 'Transfer receipt', 'Other'];
 const CHECK_BY_DOC = { 'Invoice': 'invoice', 'PO / contract': 'po', 'Tax invoice': 'tax_invoice', 'Handover / GRN': 'grn' };
 const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI', 'XII'];
@@ -276,6 +278,9 @@ function decorate(req, row) {
     ...row,
     pr_date: ymd(row.pr_date), due_date: ymd(row.due_date), last_paid_date: ymd(row.last_paid_date),
     net: num(row.net), dpp: num(row.dpp), ppn: num(row.ppn), pph: num(row.pph), dp_deduction: num(row.dp_deduction), paid_amount: num(row.paid_amount), dp_used: num(row.dp_used),
+    pct: row.pct == null ? null : num(row.pct), dp_amount: row.dp_amount == null ? null : num(row.dp_amount),
+    full_dpp: row.full_dpp == null ? null : num(row.full_dpp), full_ppn: row.full_ppn == null ? null : num(row.full_ppn), full_pph: row.full_pph == null ? null : num(row.full_pph),
+    share_pct: isPctRow(row) ? num(row.pct) : null, // set only when the PR bills part of the full value
     remaining: remaining(row),
     stage_label: stageLabelFor(req, row),
     stage_index: row.status === 'pending' && idx >= 0 ? idx + 1 : null,
@@ -333,6 +338,75 @@ function computeLines(input, taxes) {
   });
   return { lines, dpp: round2(dpp), ppn: round2(ppn), pph: round2(pph) };
 }
+/** Share of the full value a PR bills: below 1 only for a DP / instalment / final payment billed as a percentage. */
+function pctFrac(type, pct) { const p = num(pct); return PCT_TYPES.includes(type) && p > 0 && p < 100 ? p / 100 : 1; }
+const isPctRow = (row) => !!row && pctFrac(row.payment_type, row.pct) < 1;
+/**
+ * Header totals actually billed on a PR. The lines always hold the full PO / invoice value; a DP, instalment or
+ * final payment can bill a share of it, entered as a percentage or as an amount before VAT (the % then follows
+ * from the amount). VAT and WHT are scaled by the same share. Returns the billed dpp/ppn/pph plus the
+ * pct / pct_mode / dp_amount / full_* values to store.
+ */
+function billedTotals(type, calc, input) {
+  const out = { dpp: calc.dpp, ppn: calc.ppn, pph: calc.pph, pct: null, pct_mode: null, dp_amount: null, full_dpp: null, full_ppn: null, full_pph: null };
+  if (!PCT_TYPES.includes(type)) return out;
+  const mode = input.pct_mode === 'amt' ? 'amt' : 'pct';
+  let pct = null; let amt = null;
+  if (mode === 'amt') {
+    amt = round2(num(input.dp_amount));
+    if (!(amt > 0)) amt = null; else if (calc.dpp > 0) pct = Math.min(100, (amt / calc.dpp) * 100);
+  } else if (num(input.pct) > 0) pct = num(input.pct);
+  Object.assign(out, { pct_mode: mode, dp_amount: amt, pct: pct == null ? null : Math.round(pct * 10000) / 10000 });
+  const frac = pct != null && pct < 100 ? pct / 100 : 1;
+  if (frac < 1) {
+    Object.assign(out, {
+      dpp: mode === 'amt' ? amt : round2(calc.dpp * frac), ppn: round2(calc.ppn * frac), pph: round2(calc.pph * frac),
+      full_dpp: calc.dpp, full_ppn: calc.ppn, full_pph: calc.pph,
+    });
+  }
+  return out;
+}
+/** Percent of a %-based down payment already billed by the PRs that continue it; a follow-up billed in full counts as 100. */
+const LINKED_PCT_SQL = (alias, exceptParam) => `(SELECT COALESCE(SUM(CASE WHEN c.pct > 0 AND c.pct < 100 AND c.payment_type IN ('Down payment','Instalment','Final payment') THEN c.pct ELSE 100 END), 0)
+  FROM pay_requests c WHERE c.dp_link_id = ${alias}.id AND c.status NOT IN ('cancelled','rejected')${exceptParam ? ` AND (${exceptParam}::int IS NULL OR c.id <> ${exceptParam})` : ''})`;
+async function pctLinked(client, dpId, exceptId) {
+  const r = await client.query(`SELECT ${LINKED_PCT_SQL('x', '$2')} AS p FROM pay_requests x WHERE x.id = $1`, [dpId, exceptId || null]);
+  return r.rows[0] ? num(r.rows[0].p) : 0;
+}
+const fmtPct = (p) => String(Math.round(num(p) * 100) / 100);
+/** Submit-time check: "by amount" was chosen but no amount entered. */
+const shareMissing = (h) => (PCT_TYPES.includes(h.payment_type) && h.pct_mode === 'amt' && !(num(h.dp_amount) > 0) ? 'Enter the amount billed on this PR, or switch back to a percentage.' : null);
+
+/**
+ * Spend per project in IDR (reference rates from settings): each PR's net is split over its lines by tax base.
+ * Counts submitted PRs that are not rejected or cancelled. → { CODE: { idr, n } }
+ */
+async function projectSpend(client, rates, { codes, exceptId } = {}) {
+  const params = []; let filter = '';
+  if (codes) { params.push(codes); filter = `AND l.project_code = ANY($${params.length}::text[])`; }
+  const r = await client.query(
+    `SELECT l.project_code, r.id, r.currency, r.net, l.dpp, (SELECT SUM(x.dpp) FROM pay_request_lines x WHERE x.request_id = r.id) AS tot
+     FROM pay_request_lines l JOIN pay_requests r ON r.id = l.request_id
+     WHERE l.project_code IS NOT NULL AND r.status NOT IN ('draft','cancelled','rejected') ${filter}`, params);
+  const out = {};
+  for (const x of r.rows) {
+    if (exceptId && x.id === Number(exceptId)) continue;
+    const k = x.currency === 'IDR' ? 1 : num(rates[x.currency]);
+    const o = out[x.project_code] = out[x.project_code] || { idr: 0, ids: new Set() };
+    o.idr += (num(x.net) * num(x.dpp) / (num(x.tot) || 1)) * k; o.ids.add(x.id);
+  }
+  for (const c of Object.keys(out)) out[c] = { idr: Math.round(out[c].idr), n: out[c].ids.size };
+  return out;
+}
+/** This PR's share per project in IDR, the same split as projectSpend. */
+function ownProjectShare(row, lines, rates) {
+  const tot = lines.reduce((a, l) => a + num(l.dpp), 0) || 1;
+  const k = row.currency === 'IDR' ? 1 : num(rates[row.currency]);
+  const out = {};
+  for (const l of lines) if (l.project_code) out[l.project_code] = (out[l.project_code] || 0) + (num(row.net) * num(l.dpp) / tot) * k;
+  return out;
+}
+
 function validateLines(lines, paymentType) {
   if (!lines.length) return 'Add at least one line with a description, quantity and price.';
   for (const l of lines) {
@@ -350,11 +424,14 @@ function invoiceSummary(lines) {
 }
 async function dpRemainingFor(client, dpId, exceptId) {
   const r = await client.query(
-    `SELECT x.net, x.dp_closed, COALESCE((SELECT SUM(d.amount) FROM pay_request_dp d JOIN pay_requests y ON y.id = d.request_id
-       WHERE d.dp_request_id = x.id AND y.status NOT IN ('cancelled','rejected') AND ($2::int IS NULL OR y.id <> $2)), 0) AS used
+    `SELECT x.net, x.dp_closed, x.pct, x.payment_type, COALESCE((SELECT SUM(d.amount) FROM pay_request_dp d JOIN pay_requests y ON y.id = d.request_id
+       WHERE d.dp_request_id = x.id AND y.status NOT IN ('cancelled','rejected') AND ($2::int IS NULL OR y.id <> $2)), 0) AS used,
+       ${LINKED_PCT_SQL('x', '$2')} AS linked_pct
      FROM pay_requests x WHERE x.id = $1`, [dpId, exceptId || null]);
   const row = r.rows[0];
   if (!row || row.dp_closed) return 0;
+  // A %-based DP is used up once its follow-ups have billed the rest of the 100%.
+  if (isPctRow(row) && num(row.pct) + num(row.linked_pct) >= 99.999) return 0;
   return Math.max(0, round2(num(row.net) - num(row.used)));
 }
 async function writeLines(client, requestId, calc, dps) {
@@ -378,6 +455,24 @@ async function parseBody(client, req, body, existingId) {
   const currency = currencies.includes(String(body.currency || '').toUpperCase()) ? String(body.currency).toUpperCase() : (vendor.currency || 'IDR');
   const payment_type = PAYMENT_TYPES.includes(body.payment_type) ? body.payment_type : 'Vendor invoice';
   const calc = computeLines(body.lines, taxes);
+  // DP / instalment / final payment billing a share of the full value, as a % or as an amount before VAT.
+  if (PCT_TYPES.includes(payment_type)) {
+    if (body.pct_mode === 'amt') {
+      if (num(body.dp_amount) < 0) return { error: 'The amount billed on this PR cannot be negative.' };
+      if (round2(num(body.dp_amount)) - calc.dpp > 0.005) return { error: `The amount billed exceeds the full value of the lines (${fmtMoney(calc.dpp, currency)} before VAT). Enter the lines at their full PO value.` };
+    } else if (body.pct != null && body.pct !== '') {
+      const p = num(body.pct, NaN);
+      if (!(p > 0 && p <= 100)) return { error: 'The percentage must be more than 0 and at most 100.' };
+    }
+  }
+  const bill = billedTotals(payment_type, calc, body);
+  const dpLink = Number(body.dp_link_id) || null;
+  const linkedDp = dpLink ? (await client.query('SELECT id, pr_no, payment_type, pct FROM pay_requests WHERE id = $1', [dpLink])).rows[0] || null : null;
+  const billsShare = pctFrac(payment_type, bill.pct) < 1;
+  if (isPctRow(linkedDp) && PCT_TYPES.includes(payment_type) && bill.pct != null) {
+    const left = 100 - num(linkedDp.pct) - await pctLinked(client, linkedDp.id, existingId);
+    if (bill.pct - left > 0.001) return { error: `The percentage exceeds the ${fmtPct(Math.max(0, left))}% still to bill on down payment ${linkedDp.pr_no || ''}.` };
+  }
   // Down payments deducted from this bill (only paid advances of the same vendor and currency, within their remaining balance).
   const dps = [];
   if (!ADVANCE_TYPES.includes(payment_type)) {
@@ -386,13 +481,14 @@ async function parseBody(client, req, body, existingId) {
       if (!id || !(amt > 0)) continue;
       const dp = (await client.query(`SELECT id, vendor_id, currency, payment_type, status FROM pay_requests WHERE id = $1`, [id])).rows[0];
       if (!dp || dp.vendor_id !== vendorId || dp.currency !== currency || !ADVANCE_TYPES.includes(dp.payment_type) || ['draft', 'returned', 'cancelled', 'rejected'].includes(dp.status)) return { error: 'A deducted down payment must be a submitted advance of the same vendor and currency.' };
+      if (billsShare && isPctRow(linkedDp) && id === linkedDp.id) return { error: `This PR already bills only the remaining % of down payment ${linkedDp.pr_no || ''} — do not also deduct its amount.` };
       const rem = await dpRemainingFor(client, id, existingId);
       if (amt - rem > 0.005) return { error: `Down payment deduction exceeds the remaining balance (${fmtMoney(rem, currency)}).` };
       dps.push({ dp_request_id: id, amount: amt });
     }
   }
   const dp_deduction = round2(dps.reduce((a, d) => a + d.amount, 0));
-  const net = Math.max(0, round2(calc.dpp + calc.ppn - calc.pph - dp_deduction));
+  const net = Math.max(0, round2(bill.dpp + bill.ppn - bill.pph - dp_deduction));
   const checks = {}; for (const [k, v] of Object.entries(body.checks || {})) if (/^[a-z_]+$/.test(k)) checks[k] = !!v;
   const attachments = (Array.isArray(body.attachments) ? body.attachments : []).filter((a) => a && a.key).slice(0, 40).map((a) => ({
     key: String(a.key), name: clean(a.name, 200) || 'file', size: num(a.size), mime: clean(a.mime, 80), type: DOC_TYPES.includes(a.type) ? a.type : 'Other', by: a.by || actorName(req), at: a.at || new Date().toISOString(),
@@ -400,7 +496,6 @@ async function parseBody(client, req, body, existingId) {
   for (const a of attachments) { const c = CHECK_BY_DOC[a.type]; if (c) checks[c] = true; }
   const depts = [...new Set(calc.lines.map((l) => l.dept_code).filter(Boolean))];
   const projects = [...new Set(calc.lines.map((l) => l.project_code).filter(Boolean))];
-  const dpLink = Number(body.dp_link_id) || null;
   return {
     header: {
       pr_date: parseDate(body.pr_date) || new Date().toISOString().slice(0, 10), due_date: parseDate(body.due_date), vendor_id: vendorId,
@@ -408,7 +503,8 @@ async function parseBody(client, req, body, existingId) {
       payment_type, currency, purpose: clean(body.purpose, 1000), reference: clean(body.reference, 200) || invoiceSummary(calc.lines),
       department: depts[0] || null, departments: depts, projects, requested_by: clean(body.requested_by, 120) || actorName(req) || 'User',
       bank_account_id: Number(body.bank_account_id) || null, dp_link_id: dpLink, staged_note: clean(body.staged_note, 500), checks, attachments,
-      dpp: calc.dpp, ppn: calc.ppn, pph: calc.pph, dp_deduction, net,
+      dpp: bill.dpp, ppn: bill.ppn, pph: bill.pph, dp_deduction, net,
+      pct: bill.pct, pct_mode: bill.pct_mode, dp_amount: bill.dp_amount, full_dpp: bill.full_dpp, full_ppn: bill.full_ppn, full_pph: bill.full_pph,
     },
     calc, dps, vendor,
   };
@@ -457,13 +553,15 @@ router.get('/me', async (req, res) => {
     const [banks, depts, projects, taxes] = await Promise.all([
       pool.query('SELECT id, bank, account_no, currency, label FROM pay_bank_accounts WHERE is_active = true ORDER BY (currency = \'IDR\') DESC, bank'),
       pool.query(`SELECT code, name FROM proc_departments WHERE is_active = true ORDER BY name`).catch(() => ({ rows: [] })),
-      pool.query('SELECT code, name FROM pay_projects WHERE is_active = true ORDER BY code'),
+      pool.query('SELECT code, name, is_active, is_major FROM pay_projects ORDER BY code'),
       pool.query('SELECT code, kind, type, description, rate FROM pay_tax_codes WHERE is_active = true ORDER BY kind, rate, code'),
     ]);
     res.json({ success: true, data: {
       role: roleKey(req), role_name: req.user.roleName || null, is_admin: isPayAdmin(req), can_write: canWrite(req), is_payer: isPayer(req) || isPayAdmin(req), is_checker: isChecker(req) || isPayAdmin(req),
       my_steps: myStages(req), stages: req.pay.stages.map((s) => ({ stage_no: s.stage_no, label: s.label, role_key: s.role_key })), final_check: finalCheckOn(req), mail_enabled: mailEnabled(),
-      banks: banks.rows, departments: depts.rows, projects: projects.rows, taxes: taxes.rows.map((t) => ({ ...t, rate: num(t.rate) })),
+      banks: banks.rows, departments: depts.rows, projects: projects.rows.filter((p) => p.is_active).map((p) => ({ code: p.code, name: p.name, is_major: p.is_major })),
+      major_projects: projects.rows.filter((p) => p.is_major).map((p) => ({ code: p.code, name: p.name })), // incl. inactive, for the ★ badge on older PRs
+      taxes: taxes.rows.map((t) => ({ ...t, rate: num(t.rate) })),
       payment_types: PAYMENT_TYPES, doc_types: DOC_TYPES, currencies: req.pay.settings.currencies || ['IDR'], rates: req.pay.settings.rates || {}, company: req.pay.settings.company || {}, statuses: STATUSES,
     } });
   } catch (err) { fail(res, err, 'Failed to load payment settings'); }
@@ -554,10 +652,24 @@ async function detail(req, id) {
     pool.query(`SELECT d.*, x.pr_no, x.purpose, x.payment_type, x.net AS dp_net, x.paid_at FROM pay_request_dp d JOIN pay_requests x ON x.id = d.dp_request_id WHERE d.request_id = $1`, [id]),
     pool.query(`SELECT p.*, b.bank, b.account_no AS bank_account_no, b.currency AS bank_currency FROM pay_payments p LEFT JOIN pay_bank_accounts b ON b.id = p.bank_account_id WHERE p.request_id = $1 ORDER BY p.pay_date, p.id`, [id]),
     pool.query('SELECT * FROM pay_history WHERE request_id = $1 ORDER BY "createdAt", id', [id]),
-    pool.query(`SELECT id, pr_no, status, payment_type, net, purpose FROM pay_requests WHERE dp_link_id = $1 AND status NOT IN ('cancelled','rejected') ORDER BY id`, [id]),
+    pool.query(`SELECT id, pr_no, status, payment_type, net, purpose, pct FROM pay_requests WHERE dp_link_id = $1 AND status NOT IN ('cancelled','rejected') ORDER BY id`, [id]),
   ]);
   const used = ADVANCE_TYPES.includes(row.payment_type) ? (await pool.query(`SELECT d.amount, x.id, x.pr_no, x.status, x.purpose FROM pay_request_dp d JOIN pay_requests x ON x.id = d.request_id WHERE d.dp_request_id = $1 AND x.status NOT IN ('cancelled','rejected') ORDER BY x.id`, [id])).rows : [];
-  const linked = row.dp_link_id ? (await pool.query('SELECT id, pr_no, purpose, payment_type, net, status FROM pay_requests WHERE id = $1', [row.dp_link_id])).rows[0] : null;
+  const linked = row.dp_link_id ? (await pool.query('SELECT id, pr_no, purpose, payment_type, net, status, pct FROM pay_requests WHERE id = $1', [row.dp_link_id])).rows[0] : null;
+  // %-based DP: how much of the 100% its follow-ups have billed so far.
+  const pctChain = ADVANCE_TYPES.includes(row.payment_type) && isPctRow(row) ? await (async () => { const lp = await pctLinked(pool, row.id, null); return { dp_pct: num(row.pct), linked_pct: lp, left_pct: Math.max(0, round2(100 - num(row.pct) - lp)) }; })() : null;
+  // Follow-up of a %-based DP: the % other follow-ups (not this one) already billed.
+  const linkPct = isPctRow(linked) ? { dp_pct: num(linked.pct), other_pct: await pctLinked(pool, linked.id, row.id) } : null;
+  // Major projects on this PR, with budget usage in IDR (reference rates).
+  const codes = [...new Set(lines.rows.map((l) => l.project_code).filter(Boolean))];
+  const majorRows = codes.length ? (await pool.query('SELECT code, name, budget, note FROM pay_projects WHERE is_major = true AND code = ANY($1::text[]) ORDER BY code', [codes])).rows : [];
+  let major = [];
+  if (majorRows.length) {
+    const rates = req.pay.settings.rates || {};
+    const spend = await projectSpend(pool, rates, { codes: majorRows.map((p) => p.code), exceptId: row.id });
+    const own = ownProjectShare(row, lines.rows, rates);
+    major = majorRows.map((p) => ({ code: p.code, name: p.name, note: p.note || null, budget: p.budget == null ? null : num(p.budget), this_idr: Math.round(own[p.code] || 0), others_idr: (spend[p.code] || {}).idr || 0, others_n: (spend[p.code] || {}).n || 0, rate_missing: row.currency !== 'IDR' && !(num(rates[row.currency]) > 0) }));
+  }
   const d = decorate(req, row);
   const payments = await Promise.all(pays.rows.map(async (p) => ({ ...p, amount: num(p.amount), kurs: p.kurs == null ? null : num(p.kurs), debit_amount: p.debit_amount == null ? null : num(p.debit_amount), proof: p.proof ? { ...p.proof, url: await resolveUrl(p.proof.key) } : null })));
   return {
@@ -566,9 +678,11 @@ async function detail(req, id) {
     lines: lines.rows.map((l) => ({ ...l, qty: num(l.qty), price: num(l.price), disc_pct: num(l.disc_pct), vat_rate: num(l.vat_rate), wht_rate: num(l.wht_rate), dpp: num(l.dpp), ppn: num(l.ppn), pph: num(l.pph) })),
     dp_deductions: dps.rows.map((x) => ({ ...x, amount: num(x.amount), dp_net: num(x.dp_net) })),
     dp_used_by: used.map((x) => ({ ...x, amount: num(x.amount) })),
-    dp_remaining: ADVANCE_TYPES.includes(row.payment_type) ? Math.max(0, round2(num(row.net) - used.reduce((a, x) => a + num(x.amount), 0))) : null,
-    dp_link: linked ? { ...linked, net: num(linked.net) } : null,
-    continuations: children.rows.map((x) => ({ ...x, net: num(x.net) })),
+    dp_remaining: !ADVANCE_TYPES.includes(row.payment_type) ? null : pctChain && pctChain.left_pct <= 0.001 ? 0 : Math.max(0, round2(num(row.net) - used.reduce((a, x) => a + num(x.amount), 0))),
+    pct_chain: pctChain,
+    dp_link: linked ? { ...linked, net: num(linked.net), pct: linked.pct == null ? null : num(linked.pct), pct_info: linkPct } : null,
+    major,
+    continuations: children.rows.map((x) => ({ ...x, net: num(x.net), pct: isPctRow(x) ? num(x.pct) : null })),
     payments,
     history: history.rows,
     flags: await riskFlags(row, lines.rows),
@@ -596,6 +710,7 @@ router.post('/requests', async (req, res) => {
       if (!p.header.due_date) return res.status(400).json({ success: false, message: 'Enter the due date before submitting.' });
       if (!p.header.purpose) return res.status(400).json({ success: false, message: 'Describe what this payment is for.' });
       if (!(p.header.net > 0)) return res.status(400).json({ success: false, message: 'The net amount to transfer must be more than zero.' });
+      const share = shareMissing(p.header); if (share) return res.status(400).json({ success: false, message: share });
     }
     await client.query('BEGIN');
     const h = p.header;
@@ -604,10 +719,12 @@ router.post('/requests', async (req, res) => {
     const step = submit ? firstStage(req) : { status: 'draft', stage_no: null };
     const r = await client.query(
       `INSERT INTO pay_requests (pr_no, pr_date, due_date, vendor_id, vendor_snap, payment_type, currency, purpose, reference, department, departments, projects, requested_by_id, requested_by,
-         status, stage_no, bank_account_id, dp_link_id, staged_note, checks, attachments, dpp, ppn, pph, dp_deduction, net, submitted_at, "createdBy", "updatedBy")
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$28) RETURNING id`,
+         status, stage_no, bank_account_id, dp_link_id, staged_note, checks, attachments, dpp, ppn, pph, dp_deduction, net, submitted_at, "createdBy", "updatedBy",
+         pct, pct_mode, dp_amount, full_dpp, full_ppn, full_pph)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$28,$29,$30,$31,$32,$33,$34) RETURNING id`,
       [prNo, h.pr_date, h.due_date, h.vendor_id, JSON.stringify(h.vendor_snap), h.payment_type, h.currency, h.purpose, h.reference, h.department, h.departments, h.projects, req.user.id, h.requested_by,
-        step.status, step.stage_no, bank, h.dp_link_id, h.staged_note, JSON.stringify(h.checks), JSON.stringify(h.attachments), h.dpp, h.ppn, h.pph, h.dp_deduction, h.net, submit ? new Date() : null, actorName(req)]);
+        step.status, step.stage_no, bank, h.dp_link_id, h.staged_note, JSON.stringify(h.checks), JSON.stringify(h.attachments), h.dpp, h.ppn, h.pph, h.dp_deduction, h.net, submit ? new Date() : null, actorName(req),
+        h.pct, h.pct_mode, h.dp_amount, h.full_dpp, h.full_ppn, h.full_pph]);
     const id = r.rows[0].id;
     await writeLines(client, id, p.calc, p.dps);
     await logHistory(client, { requestId: id, action: 'created', to: 'draft', note: `${h.payment_type} · ${fmtMoney(h.net, h.currency)} · ${p.calc.lines.length} line(s)`, req });
@@ -637,9 +754,11 @@ router.put('/requests/:id', async (req, res) => {
     const snap = ['draft', 'returned'].includes(row.status) ? h.vendor_snap : row.vendor_snap; // the account is locked once submitted
     await client.query(
       `UPDATE pay_requests SET pr_date=$2, due_date=$3, vendor_id=$4, vendor_snap=$5, payment_type=$6, currency=$7, purpose=$8, reference=$9, department=$10, departments=$11, projects=$12, requested_by=$13,
-         bank_account_id=$14, dp_link_id=$15, staged_note=$16, checks=$17, attachments=$18, dpp=$19, ppn=$20, pph=$21, dp_deduction=$22, net=$23, "updatedBy"=$24, "updatedAt"=NOW() WHERE id=$1`,
+         bank_account_id=$14, dp_link_id=$15, staged_note=$16, checks=$17, attachments=$18, dpp=$19, ppn=$20, pph=$21, dp_deduction=$22, net=$23, "updatedBy"=$24, "updatedAt"=NOW(),
+         pct=$25, pct_mode=$26, dp_amount=$27, full_dpp=$28, full_ppn=$29, full_pph=$30 WHERE id=$1`,
       [row.id, h.pr_date, h.due_date, h.vendor_id, JSON.stringify(snap), h.payment_type, h.currency, h.purpose, h.reference, h.department, h.departments, h.projects, h.requested_by,
-        h.bank_account_id || row.bank_account_id || await defaultBankId(h.currency), h.dp_link_id, h.staged_note, JSON.stringify(h.checks), JSON.stringify(h.attachments), h.dpp, h.ppn, h.pph, h.dp_deduction, h.net, actorName(req)]);
+        h.bank_account_id || row.bank_account_id || await defaultBankId(h.currency), h.dp_link_id, h.staged_note, JSON.stringify(h.checks), JSON.stringify(h.attachments), h.dpp, h.ppn, h.pph, h.dp_deduction, h.net, actorName(req),
+        h.pct, h.pct_mode, h.dp_amount, h.full_dpp, h.full_ppn, h.full_pph]);
     await writeLines(client, row.id, p.calc, p.dps);
     await logHistory(client, { requestId: row.id, action: 'edited', from: row.status, to: row.status, note: row.status === 'approved' ? `Corrected after approval · net ${fmtMoney(h.net, h.currency)}` : row.status === 'pending' ? `Corrected during ${stageLabelFor(req, row) || 'review'} · ${p.calc.lines.length} line(s) · net ${fmtMoney(h.net, h.currency)}` : `${p.calc.lines.length} line(s) · net ${fmtMoney(h.net, h.currency)}`, req });
     await client.query('COMMIT');
@@ -668,6 +787,7 @@ router.post('/requests/:id/submit', async (req, res) => transition(req, res, {
     if (!row.due_date) throw Object.assign(new Error('Enter the due date before submitting.'), { expose: true });
     if (!row.purpose) throw Object.assign(new Error('Describe what this payment is for.'), { expose: true });
     if (!(num(row.net) > 0)) throw Object.assign(new Error('The net amount to transfer must be more than zero.'), { expose: true });
+    const share = shareMissing(row); if (share) throw Object.assign(new Error(share), { expose: true });
     const staged = clean(req.body && req.body.staged_note, 500);
     const step = firstStage(req);
     const prNo = row.pr_no || await allocateNumber(client, row.pr_date);
@@ -703,8 +823,9 @@ router.post('/requests/:id/approve', async (req, res) => transition(req, res, {
         const calc = computeLines(lines.map((l) => ({ ...l, qty: num(l.qty), price: num(l.price), disc_pct: num(l.disc_pct) })), taxes);
         const dps = (await client.query('SELECT dp_request_id, amount FROM pay_request_dp WHERE request_id = $1', [row.id])).rows.map((d) => ({ dp_request_id: d.dp_request_id, amount: num(d.amount) }));
         await writeLines(client, row.id, calc, dps);
-        const net = Math.max(0, round2(calc.dpp + calc.ppn - calc.pph - num(row.dp_deduction)));
-        await client.query('UPDATE pay_requests SET dpp=$2, ppn=$3, pph=$4, net=$5 WHERE id=$1', [row.id, calc.dpp, calc.ppn, calc.pph, net]);
+        const bill = billedTotals(row.payment_type, calc, row); // keeps the billed % of a DP / instalment / final payment
+        const net = Math.max(0, round2(bill.dpp + bill.ppn - bill.pph - num(row.dp_deduction)));
+        await client.query('UPDATE pay_requests SET dpp=$2, ppn=$3, pph=$4, net=$5, full_dpp=$6, full_ppn=$7, full_pph=$8 WHERE id=$1', [row.id, bill.dpp, bill.ppn, bill.pph, net, bill.full_dpp, bill.full_ppn, bill.full_pph]);
         await logHistory(client, { requestId: row.id, action: 'tax_corrected', from: row.status, to: row.status, note: changes.join('; '), req });
         noteExtra = ` (tax codes corrected)`;
       }
@@ -888,7 +1009,7 @@ router.get('/payments', async (req, res) => {
     if (parseDate(to)) add('p.pay_date <= ?', parseDate(to));
     if (search && String(search).trim()) { params.push(`%${String(search).trim()}%`); const i = params.length; where.push(`(r.pr_no ILIKE $${i} OR r.vendor_snap->>'name' ILIKE $${i} OR p.bank_ref ILIKE $${i})`); }
     const r = await pool.query(
-      `SELECT p.*, r.pr_no, r.currency, r.status AS request_status, r.vendor_snap, r.net, b.bank, b.account_no AS bank_account_no, b.currency AS bank_currency
+      `SELECT p.*, r.pr_no, r.currency, r.status AS request_status, r.vendor_snap, r.net, r.projects, b.bank, b.account_no AS bank_account_no, b.currency AS bank_currency
        FROM pay_payments p JOIN pay_requests r ON r.id = p.request_id LEFT JOIN pay_bank_accounts b ON b.id = p.bank_account_id WHERE ${where.join(' AND ')} ORDER BY p.pay_date DESC, p.id DESC LIMIT 500`, params);
     const counts = await pool.query(`SELECT COUNT(*) FILTER (WHERE verified_at IS NULL)::int AS unverified, COUNT(*) FILTER (WHERE verified_at IS NOT NULL)::int AS verified, COUNT(*) FILTER (WHERE verified_at IS NULL AND issue_note IS NOT NULL)::int AS flagged FROM pay_payments WHERE pending = false`);
     const data = await Promise.all(r.rows.map(async (p) => ({ ...p, amount: num(p.amount), net: num(p.net), kurs: p.kurs == null ? null : num(p.kurs), debit_amount: p.debit_amount == null ? null : num(p.debit_amount), proof: p.proof ? { ...p.proof, url: await resolveUrl(p.proof.key) } : null })));
@@ -926,13 +1047,16 @@ router.post('/payments/:id/flag', (req, res) => paymentAction(req, res, async (p
 // ─── advances (DP tracker) ──────────────────────────────────────────────────
 router.get('/advances', async (req, res) => {
   try {
-    const rows = (await pool.query(`SELECT ${REQUEST_COLS} ${FROM_REQUESTS} WHERE r.payment_type IN ('Down payment','Instalment') AND r.status NOT IN ('draft','cancelled','rejected') ORDER BY r.paid_at ASC NULLS LAST, r.id`)).rows.map((r) => decorate(req, r));
+    const rows = (await pool.query(`SELECT ${REQUEST_COLS}, ${LINKED_PCT_SQL('r')} AS linked_pct ${FROM_REQUESTS} WHERE r.payment_type IN ('Down payment','Instalment') AND r.status NOT IN ('draft','cancelled','rejected') ORDER BY r.paid_at ASC NULLS LAST, r.id`)).rows.map((r) => decorate(req, r));
     const data = rows.map((r) => {
       const paid = ['paid', 'partially_paid'].includes(r.status);
-      const rem = Math.max(0, round2(r.net - r.dp_used));
-      const state = !paid ? 'in_process' : r.dp_closed ? 'closed' : rem <= 0.5 ? 'settled' : r.dp_used > 0 ? 'partly_deducted' : 'open';
+      // %-based DP: settled once its follow-ups bill the rest of the 100%.
+      const pctLeft = r.share_pct != null ? Math.max(0, round2(100 - r.share_pct - num(r.linked_pct))) : null;
+      const rem = pctLeft != null && pctLeft <= 0.001 ? 0 : Math.max(0, round2(r.net - r.dp_used));
+      const started = r.dp_used > 0 || (pctLeft != null && num(r.linked_pct) > 0);
+      const state = !paid ? 'in_process' : r.dp_closed ? 'closed' : rem <= 0.5 ? 'settled' : started ? 'partly_deducted' : 'open';
       const age = r.last_paid_date ? Math.max(0, Math.round((Date.now() - new Date(r.last_paid_date).getTime()) / 864e5)) : null;
-      return { ...r, dp_remaining: rem, dp_state: state, age_days: age };
+      return { ...r, linked_pct: num(r.linked_pct), pct_left: pctLeft, dp_remaining: rem, dp_state: state, age_days: age };
     });
     res.json({ success: true, data });
   } catch (err) { fail(res, err, 'Failed to load advances'); }
@@ -948,7 +1072,10 @@ router.get('/advances/open', async (req, res) => {
       const rem = await dpRemainingFor(pool, r.id, except);
       const paid = ['paid', 'partially_paid'].includes(r.status);
       if (paid && rem <= 0.5) continue;
-      out.push({ id: r.id, pr_no: r.pr_no, purpose: r.purpose, payment_type: r.payment_type, status: r.status, net: num(r.net), remaining: rem, paid, last_paid_date: r.last_paid_date });
+      const pct = isPctRow(r) ? num(r.pct) : null;
+      const pctLeft = pct != null ? Math.max(0, round2(100 - pct - await pctLinked(pool, r.id, except))) : null;
+      if (pctLeft != null && pctLeft <= 0.001) continue; // its follow-ups already bill the full 100%
+      out.push({ id: r.id, pr_no: r.pr_no, purpose: r.purpose, payment_type: r.payment_type, status: r.status, net: num(r.net), remaining: rem, paid, last_paid_date: r.last_paid_date, pct, pct_left: pctLeft });
     }
     res.json({ success: true, data: out });
   } catch (err) { fail(res, err, 'Failed to load open advances'); }
@@ -972,11 +1099,12 @@ router.get('/reports/summary', async (req, res) => {
     const dept = {}, proj = {}, vendor = {}, wht = {}, month = {};
     for (const r of rows) {
       const ls = lines.filter((l) => l.request_id === r.id); const sum = ls.reduce((a, l) => a + num(l.dpp), 0) || 1;
+      const frac = pctFrac(r.payment_type, r.pct); // lines hold the full value; WHT withheld is the billed share
       for (const l of ls) {
         const share = r.net * num(l.dpp) / sum;
         const dk = l.dept_code || '—'; dept[dk] = dept[dk] || { key: dk, n: new Set(), amount: {}, idr: 0 }; dept[dk].n.add(r.id); dept[dk].amount[r.currency] = round2((dept[dk].amount[r.currency] || 0) + share); dept[dk].idr += idr(r.currency, share);
         if (l.project_code) { const pk = l.project_code; proj[pk] = proj[pk] || { key: pk, n: new Set(), amount: {}, idr: 0 }; proj[pk].n.add(r.id); proj[pk].amount[r.currency] = round2((proj[pk].amount[r.currency] || 0) + share); proj[pk].idr += idr(r.currency, share); }
-        if (num(l.pph) > 0) { const k = `${l.wht_code}|${r.currency}`; wht[k] = wht[k] || { code: l.wht_code, currency: r.currency, amount: 0, n: 0 }; wht[k].amount = round2(wht[k].amount + num(l.pph)); wht[k].n += 1; }
+        if (num(l.pph) > 0) { const k = `${l.wht_code}|${r.currency}`; wht[k] = wht[k] || { code: l.wht_code, currency: r.currency, amount: 0, n: 0 }; wht[k].amount = round2(wht[k].amount + num(l.pph) * frac); wht[k].n += 1; }
       }
       const vn = vendorOf(r).name || '—'; vendor[vn] = vendor[vn] || { key: vn, n: new Set(), amount: {}, idr: 0 }; vendor[vn].n.add(r.id); vendor[vn].amount[r.currency] = round2((vendor[vn].amount[r.currency] || 0) + r.net); vendor[vn].idr += idr(r.currency, r.net);
       const m = ymd(r.pr_date).slice(0, 7); month[m] = month[m] || { month: m, n: 0, amount: {}, paid: {} }; month[m].n += 1; month[m].amount[r.currency] = round2((month[m].amount[r.currency] || 0) + r.net); month[m].paid[r.currency] = round2((month[m].paid[r.currency] || 0) + r.paid_amount);
@@ -1202,9 +1330,14 @@ router.delete('/banks/:id', async (req, res) => {
   } catch (err) { fail(res, err, 'Failed to delete the bank account'); }
 });
 
+const projectBudget = (v) => (v === '' || v == null || !(num(v) > 0) ? null : round2(num(v)));
+const projectRow = (p) => ({ ...p, budget: p.budget == null ? null : num(p.budget) });
 router.get('/projects', async (req, res) => {
-  try { res.json({ success: true, data: (await pool.query(`SELECT p.*, (SELECT COUNT(DISTINCT l.request_id)::int FROM pay_request_lines l WHERE l.project_code = p.code) AS request_count FROM pay_projects p ORDER BY p.is_active DESC, p.code`)).rows }); }
-  catch (err) { fail(res, err, 'Failed to load projects'); }
+  try {
+    const rows = (await pool.query(`SELECT p.*, (SELECT COUNT(DISTINCT l.request_id)::int FROM pay_request_lines l WHERE l.project_code = p.code) AS request_count FROM pay_projects p ORDER BY p.is_active DESC, p.is_major DESC, p.code`)).rows;
+    const spend = await projectSpend(pool, req.pay.settings.rates || {});
+    res.json({ success: true, data: rows.map((p) => ({ ...projectRow(p), used_idr: (spend[p.code] || {}).idr || 0 })) });
+  } catch (err) { fail(res, err, 'Failed to load projects'); }
 });
 router.post('/projects', async (req, res) => {
   if (!requireAdminOrWriter(req, res)) return;
@@ -1213,17 +1346,25 @@ router.post('/projects', async (req, res) => {
     if (!code || !clean(b.name, 160)) return res.status(400).json({ success: false, message: 'Code and name are required.' });
     const dup = await pool.query('SELECT 1 FROM pay_projects WHERE code = $1', [code]);
     if (dup.rows.length) return res.status(409).json({ success: false, message: `Project ${code} already exists.` });
-    const r = await pool.query(`INSERT INTO pay_projects (code, name, is_active, "updatedBy") VALUES ($1,$2,true,$3) RETURNING *`, [code, clean(b.name, 160), actorName(req)]);
-    res.status(201).json({ success: true, data: r.rows[0] });
+    const r = await pool.query(`INSERT INTO pay_projects (code, name, is_active, is_major, budget, note, "updatedBy") VALUES ($1,$2,true,$3,$4,$5,$6) RETURNING *`,
+      [code, clean(b.name, 160), b.is_major === true, projectBudget(b.budget), clean(b.note, 500), actorName(req)]);
+    res.status(201).json({ success: true, data: projectRow(r.rows[0]) });
   } catch (err) { fail(res, err, 'Failed to create the project'); }
 });
 router.put('/projects/:code', async (req, res) => {
   if (!requireAdminOrWriter(req, res)) return;
   try {
     const b = req.body || {};
-    const r = await pool.query(`UPDATE pay_projects SET name = COALESCE($2, name), is_active = COALESCE($3, is_active), "updatedBy" = $4, "updatedAt" = NOW() WHERE code = $1 RETURNING *`, [req.params.code, clean(b.name, 160), typeof b.is_active === 'boolean' ? b.is_active : null, actorName(req)]);
+    const vals = [req.params.code, actorName(req)]; const sets = ['"updatedBy" = $2', '"updatedAt" = NOW()'];
+    const set = (col, v) => { vals.push(v); sets.push(`${col} = $${vals.length}`); };
+    if (clean(b.name, 160)) set('name', clean(b.name, 160));
+    if (typeof b.is_active === 'boolean') set('is_active', b.is_active);
+    if (typeof b.is_major === 'boolean') set('is_major', b.is_major);
+    if ('budget' in b) set('budget', projectBudget(b.budget));
+    if ('note' in b) set('note', clean(b.note, 500));
+    const r = await pool.query(`UPDATE pay_projects SET ${sets.join(', ')} WHERE code = $1 RETURNING *`, vals);
     if (!r.rows.length) return res.status(404).json({ success: false, message: 'Project not found' });
-    res.json({ success: true, data: r.rows[0] });
+    res.json({ success: true, data: projectRow(r.rows[0]) });
   } catch (err) { fail(res, err, 'Failed to update the project'); }
 });
 router.delete('/projects/:code', async (req, res) => {
