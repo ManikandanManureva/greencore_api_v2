@@ -250,10 +250,15 @@ function docNumber(kind, seq, date) {
   // (the imported history uses the same form, so the sequence continues seamlessly).
   return kind === 'PR' ? `${n}/PB/NB/GRI/${roman}/${yy}` : `LPB ${n}/GRI/${roman}/${yy}`;
 }
-async function nextSeq(client, table, dateCol, date) {
+// Next LPB sequence: one running number per year (the month in the number is the receipt month),
+// highest number used that year + 1. Counting rows instead skipped numbers: a corrected LPB keeps
+// its number and leaves a voided copy renamed "…~1" that is not a new number.
+async function nextLpbSeq(client, date) {
+  const yy = String(new Date(date).getFullYear()).slice(-2);
   const r = await client.query(
-    `SELECT COUNT(*)::int AS n FROM ${table} WHERE date_trunc('year', ${dateCol}) = date_trunc('year', $1::date)`,
-    [date],
+    `SELECT COALESCE(MAX((regexp_match(grn_no, '^LPB (\\d+)/GRI/[IVX]+/(\\d{2})$'))[1]::int), 0) AS n
+     FROM proc_receipts WHERE grn_no ~ ('^LPB \\d+/GRI/[IVX]+/' || $1 || '$')`,
+    [yy],
   );
   return r.rows[0].n + 1;
 }
@@ -1701,7 +1706,7 @@ async function createReceipt(client, req, b, opts = {}) {
 
     let grnNo = opts.grnNo || null;
     if (!grnNo) {
-      let seq = await nextSeq(client, 'proc_receipts', 'receipt_date', receiptDate);
+      let seq = await nextLpbSeq(client, receiptDate);
       grnNo = docNumber('LPB', seq, receiptDate);
       for (let tries = 0; tries < 100; tries += 1) {
         const dup = await client.query('SELECT 1 FROM proc_receipts WHERE grn_no = $1', [grnNo]);
