@@ -6,7 +6,7 @@
  *              from Extrusion into Packing is only counted once, at its final stage).
  *   available = produced - shipped (shipped comes from finished_goods_shipments below).
  * Finishing stations per material (confirmed with the user):
- *   PE  -> Extrusion only
+ *   PE  -> Extrusion or Re-packing (Re-packing added Dec 2026)
  *   PC  -> Extrusion or Packing/Re-packing
  *   PET -> Extrusion or Packing/Re-packing
  * This module intentionally carries no pricing — quantities (kg) only.

@@ -112,8 +112,10 @@ function actorName(req) {
 
 // Material -> station codes whose Completed, unconsumed output counts as produced stock,
 // per category. by_products has no entry here — it's computed from by_product_logs instead.
+// PE was Extrusion-only at first; since Nov 2026 PE pellets are also re-packed (Re-Packaging = PKG,
+// bags like 2026xxxx-PE-S1-PKG-007) and shipped from there.
 const CATEGORY_STATIONS = {
-  finished_goods: { PC: ['EXT', 'PKG'], PE: ['EXT'], PET: ['EXT', 'PKG'] },
+  finished_goods: { PC: ['EXT', 'PKG'], PE: ['EXT', 'PKG'], PET: ['EXT', 'PKG'] },
   flakes: { PC: ['WSH'], PE: ['WSH'], PET: ['WSH'] },
 };
 
